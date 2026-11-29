@@ -54,6 +54,8 @@ def worker():
             with lock:
                 snapshot.update(data)
             print("[CHECK]", checked, old, "->", current, flush=True)
+            if mode == "api" and current == "in_stock":
+                auto_tick()
             delay = interval
         except Exception as exc:
             with lock:
@@ -69,7 +71,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with lock:
             payload = dict(snapshot)
-        payload.update(version="v1.3.5", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
+        payload.update(version="v1.4.0", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -92,7 +94,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 def api_request(path, params=None, body=None, credentials=False):
     url = API_BASE + path + (("?" + urlencode(params)) if params else "")
-    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.3.5"}
+    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.4.0"}
     if credentials:
         with config_lock:
             client, secret = config["api_client"], config["api_secret"]
@@ -230,7 +232,7 @@ def system_matches(name, preferred):
     a,b=norm(name),norm(preferred)
     return a==b or (b=="ubuntu2204" and a=="ubuntu22")
 
-def manual_order(form):
+def manual_order(form, automatic=False):
     with config_lock:
         target=config["target"]
         pid=config["plan_id"]
@@ -281,6 +283,8 @@ def manual_order(form):
     if order_type!="1": raise RuntimeError("当前仅支持普通云新购，订单类型必须为字符串 1")
     if not pid.isdigit() or int(pid)<=0: raise RuntimeError("套餐 ID 无效")
     payload={"order_plan_id":int(pid),"order_type":order_type,"user_id":int(user_id),"order_data":[{"key":"template_uuid","value":template_uuid},{"key":"cycle","value":"1"},{"key":"system_name","value":system_name}]}
+    if automatic:
+        return {"payload":payload,"target":target,"pid":pid,"price":price}
     token=secrets.token_urlsafe(24)
     with order_lock:
         order_preview.clear()
@@ -345,6 +349,165 @@ def notify_created(product,number):
     return "创建接口已返回订单号："+number+"；邮件已提交 SMTP。未付款，请到官网核对。"
 
 
+
+from decimal import Decimal, InvalidOperation
+AUTO_FILE = STATE.parent / "auto_purchase.json"
+auto_lock = threading.RLock()
+
+def cents(value):
+    n=Decimal(str(value))*100
+    if not n.is_finite() or n<=0 or n!=n.to_integral_value() or n>10000000:
+        raise ValueError("金额必须为正数，最多两位小数")
+    return int(n)
+
+def auto_read():
+    if not AUTO_FILE.exists():
+        return {"active":False,"orders":[]}
+    return json.loads(AUTO_FILE.read_text())
+
+def auto_write(job):
+    AUTO_FILE.parent.mkdir(parents=True,exist_ok=True)
+    tmp=AUTO_FILE.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        json.dump(job,f,ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(AUTO_FILE)
+
+def auto_panel():
+    with auto_lock:
+        j=auto_read()
+    orders=j.get("orders",[])
+    count=sum(o.get("state") in ("created","paid") for o in orders)
+    paid=sum(o.get("amount",0) for o in orders if o.get("state")=="paid")
+    details=escape(json.dumps(orders,ensure_ascii=False,indent=2))
+    active="运行中" if j.get("active") else "已停止"
+    return f"""<section><h2>自动购买任务</h2><p>状态：{active} · 完成 {count}/{j.get('quantity',0)} 台 · 已确认支付 ¥{paid/100:.2f}</p><p>{escape(str(j.get('message','尚未启动')))}</p><form method="post" action="/auto-start"><label>商品（固定 JPIIJ-Lite / Ubuntu 22 / 月付）</label><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="1" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="24.99" required><label>本任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="24.99" required><label><input type="checkbox" name="pay" value="1" style="width:auto"> 自动账户余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我已核对历史订单、同意服务协议和限购规则，并授权本任务按以上数量及预算自动创建订单及所选付款方式</label><button>启动新任务</button></form><form method="post" action="/auto-stop"><button>停止自动购买</button></form><details><summary>任务订单记录</summary><pre>{details}</pre></details></section>"""
+
+def auto_start(form):
+    if DRY: raise RuntimeError("DRY_RUN 禁止真实购买")
+    if form.get("authorize",[""])[0]!="1": raise RuntimeError("需要明确授权")
+    qty=int(form.get("qty",["1"])[0])
+    cap=cents(form.get("max_price",[""])[0])
+    budget=cents(form.get("budget",[""])[0])
+    pay=form.get("pay",[""])[0]=="1"
+    if not 1<=qty<=10 or budget<cap: raise RuntimeError("检查数量及预算")
+    with auto_lock, config_lock:
+        old=auto_read()
+        if old.get("active") or any(o.get("state") not in ("created","paid") for o in old.get("orders",[])):
+            raise RuntimeError("旧任务仍运行或存在未明确订单，禁止启动新任务")
+        if not config["api_client"] or not config["api_secret"] or not os.getenv("AKILE_USER_ID","").isdigit():
+            raise RuntimeError("请配置 API 凭证及 AKILE_USER_ID")
+        config.update(target="JPIIJ-Lite",plan_id="826",node_id="9",os_preference="Ubuntu 22.04 LTS",mode="api",enabled=True,terms_confirmed=True)
+        persist_config()
+        auto_write({"active":True,"quantity":qty,"cap":cap,"budget":budget,"pay":pay,"orders":[],"message":"等待库存","account":hashlib.sha256((config["api_client"]+"\\0"+config["api_secret"]+"\\0"+os.getenv("AKILE_USER_ID","")).encode()).hexdigest()})
+    return "已授权启动自动购买任务"
+
+import hashlib
+def auto_stop():
+    with auto_lock:
+        j=auto_read()
+        j.update(active=False,message="已停止；不再创建或发起付款")
+        auto_write(j)
+    return "自动购买已停止"
+
+def get_order(number):
+    r=api_request("/api/order/GetOrderByOrderNo",params={"orderNo":number},credentials=True)
+    if not isinstance(r,dict) or r.get("status_code")!=0 or not isinstance(r.get("data"),dict):
+        raise RuntimeError("订单详情无法确认")
+    d=r["data"]
+    if d.get("order_no")!=number or type(d.get("id")) is not int or d["id"]<=0:
+        raise RuntimeError("订单身份无法确认")
+    return d
+
+def auto_tick():
+    if DRY: return
+    with auto_lock:
+        j=auto_read()
+        if not j.get("active"): return
+        try:
+            with config_lock:
+                account=hashlib.sha256((config["api_client"]+"\\0"+config["api_secret"]+"\\0"+os.getenv("AKILE_USER_ID","")).encode()).hexdigest()
+                if account!=j.get("account") or config["target"]!="JPIIJ-Lite" or config["plan_id"]!="826" or not config["enabled"] or config["mode"]!="api" or not config["terms_confirmed"] or not system_matches("Ubuntu 22",config["os_preference"]):
+                    raise RuntimeError("任务配置已变更，停止")
+            orders=j["orders"]
+            if any(o["state"] not in ("created","paid") for o in orders):
+                raise RuntimeError("上次订单或付款结果不明确，请官网核对")
+            if len(orders)>=j["quantity"]:
+                j.update(active=False,message="已达到购买数量")
+                auto_write(j)
+                return
+            # Catalog price is in yuan for the selected product; actual invoice is checked in cents.
+            p=manual_order({},automatic=True)
+            quoted=cents(p["price"]["price"])
+            remaining=j["budget"]-sum(o["amount"] for o in orders)
+            limit=min(j["cap"],remaining)
+            if quoted>limit:
+                j.update(active=False,message="超过授权价格或剩余预算")
+                auto_write(j)
+                return
+            if p["target"]!="JPIIJ-Lite" or p["pid"]!="826": raise RuntimeError("目标商品不匹配")
+            o={"state":"creating","amount":quoted}
+            orders.append(o)
+            auto_write(j)
+            with config_lock:
+                if not config["enabled"] or config["target"]!="JPIIJ-Lite" or config["plan_id"]!="826" or hashlib.sha256((config["api_client"]+"\\0"+config["api_secret"]+"\\0"+os.getenv("AKILE_USER_ID","")).encode()).hexdigest()!=j["account"]:
+                    raise RuntimeError("配置已变化")
+                r=api_request("/api/storeApi/makeOrder",body=p["payload"],credentials=True)
+            d=r.get("data") if isinstance(r,dict) and r.get("status_code")==0 else None
+            number=d.get("order_no") if isinstance(d,dict) else d
+            if not isinstance(number,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",number):
+                raise RuntimeError("建单结果不明确，禁止重复")
+            o.update(number=number,state="checking")
+            auto_write(j)
+            j["message"]=notify_created(p["target"],number)
+            with config_lock:
+                detail=get_order(number)
+                amount=detail.get("order_price")
+                if type(amount) is not int or not 0<amount<=limit or detail.get("order_status")!=1:
+                    raise RuntimeError("实际订单金额或状态异常，未发起付款")
+                o["amount"]=amount
+                o["id"]=detail["id"]
+                if j["pay"]:
+                    if not config["enabled"] or config["target"]!="JPIIJ-Lite" or config["plan_id"]!="826" or hashlib.sha256((config["api_client"]+"\\0"+config["api_secret"]+"\\0"+os.getenv("AKILE_USER_ID","")).encode()).hexdigest()!=j["account"]:
+                        raise RuntimeError("配置已变化，未付款")
+                    o["state"]="paying"
+                    auto_write(j)
+                    api_request("/api/storeApi/pay",body={"order_id":o["id"],"pay_gw":"credit"},credentials=True)
+                else:
+                    o["state"]="created"
+                    auto_write(j)
+            if j["pay"]:
+                for _ in range(20):
+                    with config_lock:
+                        if hashlib.sha256((config["api_client"]+"\\0"+config["api_secret"]+"\\0"+os.getenv("AKILE_USER_ID","")).encode()).hexdigest()!=j["account"]:
+                            raise RuntimeError("凭证变更，请核对支付结果")
+                        detail=get_order(number)
+                    if detail["id"]!=o["id"] or detail.get("order_price")!=amount:
+                        raise RuntimeError("付款订单不匹配")
+                    if detail.get("order_status")==2:
+                        o["state"]="paid"
+                        auto_write(j)
+                        msg="商品：JPIIJ-Lite\\n订单号："+number+"\\n已支付：¥"+format(amount/100,".2f")+"\\nhttps://akile.ai/console/finance/order/"+number
+                        try:
+                            monitor.send_mail("【Akile余额付款成功】JPIIJ-Lite",msg,"<pre>"+escape(msg)+"</pre>")
+                            j["message"]="已确认付款，SMTP 已接受通知"
+                        except Exception:
+                            j["message"]="已确认付款，但邮件发送失败"
+                        break
+                    if detail.get("order_status")!=1: raise RuntimeError("订单状态异常")
+                    time.sleep(3)
+                else: raise RuntimeError("付款确认超时，禁止再次扣款")
+            if len(orders)>=j["quantity"]:
+                j["active"]=False
+                j["message"]+="；已达到目标数量"
+            auto_write(j)
+        except Exception as exc:
+            j.update(active=False,message="已暂停："+str(exc)[:300])
+            auto_write(j)
+            raise
+
+
 def load_config():
     if CONFIG.exists():
         config.update(json.loads(CONFIG.read_text()))
@@ -376,7 +539,7 @@ def page(message="", rows=""):
         broadcast = config["broadcast_confirmed"]
     with lock:
         status = dict(snapshot)
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #30363d}}td button{{margin:0;white-space:nowrap}}.catalog{{overflow-x:auto;margin-top:20px}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.3.5</span> <small>官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS["api_client"] else "未读取")}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS["api_secret"] else "未读取")}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_client"] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_secret"] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>仅保存购买计划；实际下单须遵守平台限购，当前不会创建订单。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><p>自动下单：未启用，等待官方接口参数验证。普通补货不发邮件；正式订单成功通知待接入。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section>{test_order_form()}</main></html>"""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #30363d}}td button{{margin:0;white-space:nowrap}}.catalog{{overflow-x:auto;margin-top:20px}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.4.0</span> <small>官方 API · 自动购买需单独授权</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS["api_client"] else "未读取")}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS["api_secret"] else "未读取")}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_client"] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_secret"] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>正式购买数量及预算在自动购买任务中设置。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><p>自动下单及余额付款需在独立任务中授权。普通补货不发邮件。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><details><summary>高级诊断</summary><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form></details>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section>{auto_panel()}<details><summary>旧版手动测试（仅诊断）</summary>{test_order_form()}</details></main></html>"""
 class Dashboard(Handler):
     def auth(self):
         password = os.getenv("ADMIN_PASSWORD", "")
@@ -451,6 +614,10 @@ class Dashboard(Handler):
                             config[key] = form[key][0].strip()
                     persist_config()
                 self.html("设置已保存")
+            elif self.path == "/auto-start":
+                self.html(auto_start(form))
+            elif self.path == "/auto-stop":
+                self.html(auto_stop())
             elif self.path == "/test-api":
                 result = api_request("/api/order/GetOrderListByUserId", body={"page_num":1,"page_size":1}, credentials=True)
                 if not isinstance(result,dict) or result.get("status_code") not in (0,200):
@@ -489,7 +656,9 @@ class Dashboard(Handler):
             elif self.path == "/reset-order-lock":
                 self.html(reset_legacy_order_lock(form))
             elif self.path == "/submit-order":
-                self.html(submit_order(form))
+                with auto_lock:
+                    if auto_read().get("active"): raise RuntimeError("自动任务运行中，禁止手动下单")
+                    self.html(submit_order(form))
             elif self.path == "/test-mail":
                 if DRY:
                     self.redirect_mail("dry")
