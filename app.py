@@ -105,7 +105,21 @@ def api_request(path, params=None, body=None, credentials=False):
     with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as resp:
         data = json.loads(resp.read(4000000))
     if isinstance(data, dict) and "status_code" in data and data["status_code"] not in (0, 200):
-        raise RuntimeError("API 返回错误代码：" + str(data["status_code"])[:40])
+        # Some endpoints may use a different business success code.
+        # Accept only structurally valid product data for read-only inventory queries.
+        if path == "/api/storeApi/GetTemplates":
+            try:
+                find_products(data)
+                return data
+            except RuntimeError:
+                pass
+        message = next((data[k] for k in ("message","msg","status_msg","error") if isinstance(data.get(k), str)), "")
+        # Never expose credentials in status or logs.
+        if credentials:
+            for value in (client, secret):
+                if value:
+                    message = message.replace(value, "[redacted]")
+        raise RuntimeError("API 返回错误代码：" + str(data["status_code"])[:40] + ("；服务端消息：" + message[:250] if message else "；未返回可识别商品数据"))
     return data
 def find_products(data):
     result = []
@@ -255,7 +269,7 @@ class Dashboard(Handler):
             else:
                 self.send_error(404)
         except Exception as exc:
-            self.html("操作失败："+type(exc).__name__+(" HTTP "+str(exc.code) if hasattr(exc,"code") else ""))
+            self.html("操作失败："+(str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__+(" HTTP "+str(exc.code) if hasattr(exc,"code") else "")))
 
 if __name__ == "__main__":
     load()
