@@ -24,29 +24,7 @@ def save(data):
     tmp.write_text(json.dumps(data, ensure_ascii=False))
     tmp.replace(STATE)
 
-def startup_mail_test():
-    token = os.getenv("TEST_MAIL", "").strip()
-    if not token or token == "0":
-        return
-    marker = STATE.parent / "test_mail_sent.json"
-    try:
-        if marker.exists() and json.loads(marker.read_text()).get("token") == token:
-            return
-        from test_mail import send_test
-        if DRY:
-            print("[TEST_MAIL] DRY_RUN enabled; no email sent", flush=True)
-            return
-        send_test()
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        tmp = marker.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"token": token}))
-        tmp.replace(marker)
-        print("[TEST_MAIL] SMTP accepted test email", flush=True)
-    except Exception as exc:
-        print("[TEST_MAIL ERROR]", str(exc), flush=True)
-
 def worker():
-    startup_mail_test()
     delay = INTERVAL
     while True:
         with config_lock:
@@ -211,10 +189,15 @@ class Dashboard(Handler):
             return
         if not self.auth():
             return
-        if self.path == "/":
-            self.html()
+        if self.path in ("/", "/?mail=sent", "/?mail=dry", "/?mail=failed"):
+            self.html({"/?mail=sent":"SMTP 已接受测试邮件，请查看邮箱","/?mail=dry":"DRY_RUN 已开启，未发送实际邮件","/?mail=failed":"测试邮件发送失败，请检查配置或日志"}.get(self.path,""))
         else:
             super().do_GET()
+    def redirect_mail(self, result):
+        self.send_response(303)
+        self.send_header("Location", "/?mail=" + result)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
     def do_POST(self):
         if not self.auth():
             return
@@ -259,11 +242,16 @@ class Dashboard(Handler):
                 self.html("商品查询成功", "<pre>"+escape(json.dumps(items,ensure_ascii=False,indent=2))+"</pre>")
             elif self.path == "/test-mail":
                 if DRY:
-                    self.html("DRY_RUN 已开启，未发送实际邮件")
+                    self.redirect_mail("dry")
                     return
                 from test_mail import send_test
-                send_test()
-                self.html("SMTP 已接受测试邮件，请查看邮箱")
+                try:
+                    send_test()
+                except Exception as exc:
+                    print("[TEST_MAIL ERROR]", type(exc).__name__, flush=True)
+                    self.redirect_mail("failed")
+                    return
+                self.redirect_mail("sent")
             else:
                 self.send_error(404)
         except Exception as exc:
