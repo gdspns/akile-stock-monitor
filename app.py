@@ -69,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with lock:
             payload = dict(snapshot)
-        payload.update(version="v1.2.4", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
+        payload.update(version="v1.2.5", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -84,7 +84,7 @@ from html import escape
 from urllib.parse import parse_qs
 CONFIG = STATE.parent / "config.json"
 config_lock = threading.RLock()
-config = {"api_client": os.getenv("AKILE_API_CLIENT", ""), "api_secret": os.getenv("AKILE_API_SECRET", ""), "interval": INTERVAL, "enabled": True, "node_id":"9", "target":"JPIIJ-Lite", "mode":"api", "os_preference":"Ubuntu 22.04 LTS", "quantity":1}
+config = {"api_client": os.getenv("AKILE_API_CLIENT", ""), "api_secret": os.getenv("AKILE_API_SECRET", ""), "interval": INTERVAL, "enabled": True, "node_id":"9", "target":"JPIIJ-Lite", "mode":"api", "os_preference":"Ubuntu 22.04 LTS", "quantity":1,"plan_id":"","shop_code":"","terms_confirmed":False,"broadcast_confirmed":False}
 from urllib.parse import urlencode
 API_BASE = "https://api.akile.ai/api/v1"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -92,7 +92,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 def api_request(path, params=None, body=None, credentials=False):
     url = API_BASE + path + (("?" + urlencode(params)) if params else "")
-    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.2.4"}
+    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.2.5"}
     if credentials:
         with config_lock:
             client, secret = config["api_client"], config["api_secret"]
@@ -121,40 +121,82 @@ def api_request(path, params=None, body=None, credentials=False):
                     message = message.replace(value, "[redacted]")
         raise RuntimeError("API 返回错误代码：" + str(data["status_code"])[:40] + ("；服务端消息：" + message[:250] if message else "；未返回可识别商品数据"))
     return data
-def find_products(data):
+def find_products(data, default_node=""):
     result = []
-    def walk(x):
+    def walk(x, node="", area=""):
         if isinstance(x, str):
             if x.strip().startswith(("[","{")):
-                try: walk(json.loads(x))
+                try: walk(json.loads(x),node,area)
                 except ValueError: pass
         elif isinstance(x, dict):
+            node = str(x.get("node_id",x.get("nodeId",node)) or node)
+            area = str(x.get("area_name",x.get("areaName",area)) or area)
+            if any(k in x for k in ("plans","plan_list","plan_datas","plan_data","planData","templates")) and not node and "id" in x:
+                node = str(x["id"])
             if isinstance(x.get("plan_name"), str) and type(x.get("stock")) is int and "id" in x:
-                result.append({k:x.get(k) for k in ("id","plan_name","stock","price_datas","is_pre_sale")})
+                result.append({**{k:x.get(k) for k in ("id","plan_name","stock","price_datas","is_pre_sale")},"node_id":node or default_node,"area":area})
             else:
-                for v in x.values(): walk(v)
+                for k,v in x.items():
+                    walk(v,node,area)
         elif isinstance(x, list):
-            for v in x: walk(v)
+            for v in x: walk(v,node,area)
     walk(data)
     if not result: raise RuntimeError("API 未返回可识别的套餐库存字段")
     return result
+
+catalog_lock = threading.Lock()
+catalog_cache = []
+catalog_time = 0
+
+def all_products(force=False):
+    global catalog_cache, catalog_time
+    with catalog_lock:
+        if catalog_cache and time.monotonic()-catalog_time<60:
+            return catalog_cache
+        with config_lock:
+            shop_code = config["shop_code"]
+        errors=[]
+        for path,params in [
+            ("/store/GetVpsStoreV2",None),
+            ("/store/GetVpsStore",None),
+            ("/api/storeApi/GetVpsStore",{"shop_code":shop_code})
+        ]:
+            try:
+                rows=find_products(api_request(path,params))
+                catalog_cache=rows
+                catalog_time=time.monotonic()
+                return rows
+            except Exception as exc:
+                errors.append(path+"："+str(exc)[:220])
+        raise RuntimeError("；".join(errors))
+
 def products_for(node):
     try:
-        raw = api_request("/api/storeApi/GetTemplates", {"nodeId":node})
-        return find_products(raw)
+        return find_products(api_request("/api/storeApi/GetTemplates", {"nodeId":node}),node)
     except RuntimeError as exc:
         raise RuntimeError("GetTemplates (nodeId=" + str(node) + ")：" + str(exc)) from None
+
 def api_stock():
     with config_lock:
-        node = config["node_id"]
-        target = config["target"]
-    items = [p for p in products_for(node) if p["plan_name"] == target]
-    if len(items) != 1 or items[0]["stock"] < 0 or items[0].get("is_pre_sale") is True:
-        raise RuntimeError("目标套餐不存在、库存不明确或为预售")
+        target=config["target"]
+        plan_id=config["plan_id"]
+    rows=all_products()
+    items=[p for p in rows if p["plan_name"]==target and (not plan_id or str(p["id"])==plan_id)]
+    if len(items)!=1 or items[0]["stock"]<0 or items[0].get("is_pre_sale") is True:
+        raise RuntimeError("目标套餐不存在、重名、库存不明确或为预售，请从全部商品列表重新选择")
     with lock:
-        snapshot["stock"] = items[0]["stock"]
-    return "in_stock" if items[0]["stock"] > 0 else "sold_out"
+        snapshot["stock"]=items[0]["stock"]
+    return "in_stock" if items[0]["stock"]>0 else "sold_out"
 
+def catalog_html(items):
+    out=['<div class="catalog"><h3>商品库存列表</h3><p>仅显示查询到的数据；库存可能实时变化。</p><table><thead><tr><th>商品 / ID</th><th>库存</th><th>价格（API 原值）</th><th>操作</th></tr></thead><tbody>']
+    for i,p in enumerate(items):
+        prices=p.get("price_datas") or []
+        price_text=" / ".join(str(v.get("price",""))+"（周期 "+str(v.get("cycle",""))+"）" for v in prices if isinstance(v,dict)) if isinstance(prices,list) else ""
+        color="#3fb950" if p["stock"]>0 else "#f85149"
+        out.append('<tr><td>'+escape(p["plan_name"])+'<br><small>套餐 '+escape(str(p["id"]))+' · 节点 '+escape(p["node_id"] or "未识别")+'</small></td><td style="color:'+color+'">'+str(p["stock"])+'</td><td>'+escape(price_text or "未知")+'</td><td><form method="post" action="/select-product"><input type="hidden" name="plan_id" value="'+escape(str(p["id"]),quote=True)+'"><input type="hidden" name="target" value="'+escape(p["plan_name"],quote=True)+'"><button>选择监控</button></form></td></tr>')
+    out.append("</tbody></table></div>")
+    return "".join(out)
 def load_config():
     if CONFIG.exists():
         config.update(json.loads(CONFIG.read_text()))
@@ -177,9 +219,13 @@ def page(message="", rows=""):
         mode = config["mode"]
         os_preference = escape(str(config["os_preference"]))
         quantity = int(config["quantity"])
+        plan_id = escape(str(config["plan_id"]))
+        shop_code = escape(str(config["shop_code"]))
+        terms = config["terms_confirmed"]
+        broadcast = config["broadcast_confirmed"]
     with lock:
         status = dict(snapshot)
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.2.4</span> <small>官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password"><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password"><label>节点 ID</label><input name="node_id" value="{node}" required><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>仅保存购买计划；实际下单须遵守平台限购，当前不会创建订单。</small><p>自动下单：未启用，等待官方接口参数验证。普通补货不发邮件；正式订单成功通知待接入。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/products"><button>获取当前节点商品列表</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section></main></html>"""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #30363d}}td button{{margin:0;white-space:nowrap}}.catalog{{overflow-x:auto;margin-top:20px}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.2.5</span> <small>官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password"><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password"><label>节点 ID</label><input name="node_id" value="{node}" required><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>仅保存购买计划；实际下单须遵守平台限购，当前不会创建订单。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><p>自动下单：未启用，等待官方接口参数验证。普通补货不发邮件；正式订单成功通知待接入。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section></main></html>"""
 class Dashboard(Handler):
     def auth(self):
         password = os.getenv("ADMIN_PASSWORD", "")
@@ -248,7 +294,7 @@ class Dashboard(Handler):
                     mode = form.get("mode", ["api"])[0]
                     if not node.isdecimal() or not target or len(target)>100 or mode not in ("api","web"):
                         raise ValueError()
-                    config.update(node_id=node, target=target, mode=mode)
+                    config.update(node_id=node, target=target, mode=mode, plan_id=form.get("plan_id",[""])[0].strip(), shop_code=form.get("shop_code",[""])[0].strip(), terms_confirmed="terms_confirmed" in form, broadcast_confirmed="broadcast_confirmed" in form)
                     for key in ("api_client", "api_secret"):
                         if form.get(key, [""])[0].strip():
                             config[key] = form[key][0].strip()
@@ -259,6 +305,24 @@ class Dashboard(Handler):
                 if not isinstance(result,dict) or result.get("status_code") not in (0,200):
                     raise RuntimeError("无法确认凭证")
                 self.html("订单列表 API 返回成功，未创建订单")
+            elif self.path == "/catalog":
+                items=all_products()
+                query=form.get("search",[""])[0].strip().casefold()
+                items=[p for p in items if (not query or query in p["plan_name"].casefold()) and ("available" not in form or p["stock"]>0)]
+                self.html("找到 "+str(len(items))+" 个商品",catalog_html(items))
+            elif self.path == "/select-product":
+                pid=form.get("plan_id",[""])[0]
+                target=form.get("target",[""])[0]
+                matches=[p for p in all_products() if str(p["id"])==pid and p["plan_name"]==target]
+                if len(matches)!=1:
+                    raise RuntimeError("商品不存在或重复，请重新获取列表")
+                item=matches[0]
+                with config_lock:
+                    config.update(target=item["plan_name"],plan_id=str(item["id"]),mode="api")
+                    if item["node_id"].isdecimal():
+                        config["node_id"]=item["node_id"]
+                    persist_config()
+                self.html("已选择监控 "+item["plan_name"]+"，未创建订单")
             elif self.path == "/products":
                 with config_lock:
                     node = config["node_id"]
