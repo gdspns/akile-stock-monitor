@@ -15,7 +15,7 @@ snapshot = {"product": monitor.PRODUCT, "status": "unknown", "lastCheck": None, 
 def load():
     if STATE.exists():
         data = json.loads(STATE.read_text())
-        if data.get("url") == URL and data.get("product") == monitor.PRODUCT and data.get("status") in ("sold_out", "in_stock"):
+        if data.get("url") == URL and data.get("status") in ("sold_out", "in_stock"):
             snapshot.update(data)
 
 def save(data):
@@ -56,21 +56,27 @@ def worker():
             time.sleep(2)
             continue
         try:
-            current = monitor.check(URL)
+            with config_lock:
+                mode = config["mode"]
+                target = config["target"]
+                node = config["node_id"]
+            current = api_stock() if mode == "api" else monitor.check(URL)
+            if mode == "web":
+                target, node = monitor.PRODUCT, "9"
             checked = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
             with lock:
                 data = dict(snapshot)
-            old = data["status"]
+            old = data["status"] if data.get("product") == target and data.get("node_id") == node and data.get("mode") == mode else "unknown"
             if old == "sold_out" and current == "in_stock":
-                subject = "【Akile补货】JPIIJ-Lite 已恢复库存"
-                body = f"JPIIJ-Lite 售罄 → 有货\n检测时间：{checked}\n购买链接：{URL}"
+                subject = "【Akile补货】" + target + " 已恢复库存"
+                body = f"{target} 售罄 → 有货\n检测时间：{checked}\n购买链接：{URL}"
                 if DRY:
                     print("[DRY_RUN]", body, flush=True)
                 else:
                     from html import escape
                     monitor.send_mail(subject, body, "<pre>" + escape(body) + "</pre>")
                     data["notifiedCount"] += 1
-            data.update(status=current, lastCheck=checked, error=None, url=URL)
+            data.update(status=current, lastCheck=checked, error=None, url=URL, product=target, node_id=node, mode=mode)
             save(data)
             with lock:
                 snapshot.update(data)
@@ -105,10 +111,63 @@ from html import escape
 from urllib.parse import parse_qs
 CONFIG = STATE.parent / "config.json"
 config_lock = threading.RLock()
-config = {"api_key": os.getenv("AKILE_API_KEY", ""), "interval": INTERVAL, "enabled": True}
+config = {"api_client": os.getenv("AKILE_API_CLIENT", ""), "api_secret": os.getenv("AKILE_API_SECRET", ""), "interval": INTERVAL, "enabled": True, "node_id":"9", "target":"JPIIJ-Lite", "mode":"api"}
+from urllib.parse import urlencode
+API_BASE = "https://api.akile.ai/api/v1"
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+def api_request(path, params=None, body=None, credentials=False):
+    url = API_BASE + path + (("?" + urlencode(params)) if params else "")
+    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.2.0"}
+    if credentials:
+        with config_lock:
+            client, secret = config["api_client"], config["api_secret"]
+        if not client or not secret:
+            raise ValueError("请先填写两个 API 凭证")
+        headers.update({"Api-Client":client,"Api-Secret":secret})
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, headers=headers, data=None if body is None else json.dumps(body).encode())
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as resp:
+        data = json.loads(resp.read(4000000))
+    if isinstance(data, dict) and "status_code" in data and data["status_code"] not in (0, 200):
+        raise RuntimeError("API 返回错误代码：" + str(data["status_code"])[:40])
+    return data
+def find_products(data):
+    result = []
+    def walk(x):
+        if isinstance(x, str):
+            if x.strip().startswith(("[","{")):
+                try: walk(json.loads(x))
+                except ValueError: pass
+        elif isinstance(x, dict):
+            if isinstance(x.get("plan_name"), str) and type(x.get("stock")) is int and "id" in x:
+                result.append({k:x.get(k) for k in ("id","plan_name","stock","price_datas","is_pre_sale")})
+            else:
+                for v in x.values(): walk(v)
+        elif isinstance(x, list):
+            for v in x: walk(v)
+    walk(data)
+    if not result: raise RuntimeError("API 未返回可识别的套餐库存字段")
+    return result
+def products_for(node):
+    return find_products(api_request("/api/storeApi/GetTemplates", {"nodeId":node}))
+def api_stock():
+    with config_lock:
+        node = config["node_id"]
+        target = config["target"]
+    items = [p for p in products_for(node) if p["plan_name"] == target]
+    if len(items) != 1 or items[0]["stock"] < 0 or items[0].get("is_pre_sale") is True:
+        raise RuntimeError("目标套餐不存在、库存不明确或为预售")
+    with lock:
+        snapshot["stock"] = items[0]["stock"]
+    return "in_stock" if items[0]["stock"] > 0 else "sold_out"
+
 def load_config():
     if CONFIG.exists():
         config.update(json.loads(CONFIG.read_text()))
+    config.pop("api_key", None)
 def persist_config():
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG.with_suffix(".tmp")
@@ -116,14 +175,18 @@ def persist_config():
     with os.fdopen(fd, "w") as f:
         json.dump(config, f)
     tmp.replace(CONFIG)
-def page(message=""):
+def page(message="", rows=""):
     with config_lock:
         interval = config["interval"]
         enabled = config["enabled"]
-        key_status = "已保存" if config["api_key"] else "未设置"
+        client_status = "已保存" if config["api_client"] else "未设置"
+        secret_status = "已保存" if config["api_secret"] else "未设置"
+        node = escape(str(config["node_id"]))
+        target = escape(config["target"])
+        mode = config["mode"]
     with lock:
         status = dict(snapshot)
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#f4f6fa;color:#172033;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:white;border:1px solid #dce2ea;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #bac5d3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#1555bc;color:white;margin-top:16px;cursor:pointer}}small{{color:#526176}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style><main><h1>Akile 库存监控中心</h1><small>JPIIJ-Lite · API 下单尚未验证 · 不自动付款</small><section><h2>实时状态</h2><p>库存：{escape(str(status.get('status')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><form method="post" action="/save"><label>API 密钥（{key_status}，留空保留原值）</label><input type="password" name="api_key" autocomplete="new-password"><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用网页库存监控</label><p>地区 5 · 节点 9 · 套餐 826（待 API 核实）</p><p>自动下单：未启用，等待官方接口参数验证。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section></main></html>"""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#f4f6fa;color:#172033;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:white;border:1px solid #dce2ea;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #bac5d3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#1555bc;color:white;margin-top:16px;cursor:pointer}}small{{color:#526176}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style><main><h1>Akile 库存监控中心</h1><small>v1.2.0 · 官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password"><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password"><label>节点 ID</label><input name="node_id" value="{node}" required><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><p>自动下单：未启用，等待官方接口参数验证。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/products"><button>获取当前节点商品列表</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section></main></html>"""
 class Dashboard(Handler):
     def auth(self):
         password = os.getenv("ADMIN_PASSWORD", "")
@@ -137,8 +200,8 @@ class Dashboard(Handler):
             self.end_headers()
             return False
         return True
-    def html(self, message=""):
-        body = page(message).encode()
+    def html(self, message="", rows=""):
+        body = page(message, rows).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -178,10 +241,27 @@ class Dashboard(Handler):
                     raise ValueError()
                 with config_lock:
                     config.update(interval=interval, enabled="enabled" in form)
-                    if form.get("api_key", [""])[0].strip():
-                        config["api_key"] = form["api_key"][0].strip()
+                    node = form.get("node_id", ["9"])[0].strip()
+                    target = form.get("target", ["JPIIJ-Lite"])[0].strip()
+                    mode = form.get("mode", ["api"])[0]
+                    if not node.isdecimal() or not target or len(target)>100 or mode not in ("api","web"):
+                        raise ValueError()
+                    config.update(node_id=node, target=target, mode=mode)
+                    for key in ("api_client", "api_secret"):
+                        if form.get(key, [""])[0].strip():
+                            config[key] = form[key][0].strip()
                     persist_config()
                 self.html("设置已保存")
+            elif self.path == "/test-api":
+                result = api_request("/api/order/GetOrderListByUserId", body={"page_num":1,"page_size":1}, credentials=True)
+                if not isinstance(result,dict) or result.get("status_code") not in (0,200):
+                    raise RuntimeError("无法确认凭证")
+                self.html("订单列表 API 返回成功，未创建订单")
+            elif self.path == "/products":
+                with config_lock:
+                    node = config["node_id"]
+                items = products_for(node)
+                self.html("商品查询成功", "<pre>"+escape(json.dumps(items,ensure_ascii=False,indent=2))+"</pre>")
             elif self.path == "/test-mail":
                 if DRY:
                     self.html("DRY_RUN 已开启，未发送实际邮件")
@@ -191,8 +271,8 @@ class Dashboard(Handler):
                 self.html("SMTP 已接受测试邮件，请查看邮箱")
             else:
                 self.send_error(404)
-        except Exception:
-            self.html("操作失败，请检查配置或服务日志")
+        except Exception as exc:
+            self.html("操作失败："+type(exc).__name__+(" HTTP "+str(exc.code) if hasattr(exc,"code") else ""))
 
 if __name__ == "__main__":
     load()
