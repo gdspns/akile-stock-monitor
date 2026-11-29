@@ -69,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with lock:
             payload = dict(snapshot)
-        payload.update(version="v1.3.3", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
+        payload.update(version="v1.3.4", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -92,7 +92,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 def api_request(path, params=None, body=None, credentials=False):
     url = API_BASE + path + (("?" + urlencode(params)) if params else "")
-    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.3.3"}
+    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.3.4"}
     if credentials:
         with config_lock:
             client, secret = config["api_client"], config["api_secret"]
@@ -209,7 +209,7 @@ def test_order_form():
         ready=bool(config["api_client"] and config["api_secret"])
         target=escape(str(config["target"]))
         os_name=escape(str(config["os_preference"]))
-    return '<section><h2>真实下单测试（不付款）</h2><p>目标：'+target+'　系统偏好：'+os_name+'　测试数量：1 台 · 月付</p><form method="post" action="/test-order"><label>用户 ID（留空自动从历史订单识别）</label><input name="user_id" inputmode="numeric" placeholder="可选"><label>新购订单类型（官方枚举尚未验证）</label><input name="order_type" value="新购" required><button '+('' if ready else 'disabled')+'>自动获取系统模板并准备下单</button></form><small>不再要求买过相同商品。确认后仅提交一笔订单，不付款。</small></section>'
+    return '<section><h2>真实下单测试（不付款）</h2><p>目标：'+target+'　系统偏好：'+os_name+'　测试数量：1 台 · 月付</p><form method="post" action="/test-order"><label>用户 ID（留空自动从历史订单识别）</label><input name="user_id" inputmode="numeric" placeholder="可通过 AKILE_USER_ID 环境变量配置"><label>订单类型（普通云新购）</label><input name="order_type" value="1" readonly><button '+('' if ready else 'disabled')+'>自动获取系统模板并准备下单</button></form><small>不再要求买过相同商品。确认后仅提交一笔订单，不付款。</small><form method="post" action="/reset-order-lock"><label><input type="checkbox" name="verified" value="1" required style="width:auto">我已在官网核对，上次明确返回订单类型错误且未生成订单（不是超时或结果未知）</label><button>解除旧版失败测试锁</button></form></section>'
 
 import secrets, re
 order_preview = {}
@@ -273,19 +273,32 @@ def manual_order(form):
     result=api_request("/api/order/GetOrderListByUserId",body={"page_num":1,"page_size":20},credentials=True)
     if not isinstance(result,dict) or result.get("status_code") not in (0,200): raise RuntimeError("订单列表查询失败")
     ids={str(row["user_id"]) for row in order_rows(result.get("data")) if str(row.get("user_id","")).isdigit() and int(row["user_id"])>0}
-    user_id=form.get("user_id",[""])[0].strip()
+    user_id=form.get("user_id",[""])[0].strip() or os.getenv("AKILE_USER_ID","").strip()
     if not user_id and len(ids)==1: user_id=next(iter(ids))
     if not user_id.isdigit() or int(user_id)<=0: raise RuntimeError("未识别唯一用户 ID，请填写自己账号的数字用户 ID")
     if ids and user_id not in ids: raise RuntimeError("填写的用户 ID 与当前凭证的订单记录不一致")
-    order_type=form.get("order_type",["新购"])[0].strip()
-    if order_type!="新购": raise RuntimeError("当前仅允许测试新购字面量「新购」，其他订单类型尚未验证")
+    order_type=form.get("order_type",["1"])[0].strip()
+    if order_type!="1": raise RuntimeError("当前仅支持普通云新购，订单类型必须为字符串 1")
     if not pid.isdigit() or int(pid)<=0: raise RuntimeError("套餐 ID 无效")
     payload={"order_plan_id":int(pid),"order_type":order_type,"user_id":int(user_id),"order_data":[{"key":"template_uuid","value":template_uuid},{"key":"cycle","value":"1"},{"key":"system_name","value":system_name}]}
     token=secrets.token_urlsafe(24)
     with order_lock:
         order_preview.clear()
         order_preview.update(token=token, expires=time.monotonic()+300, payload=payload, target=target,pid=pid,price=price,os_name=os_name,client=config["api_client"],secret=config["api_secret"])
-    return '<section><h3>确认真实下单</h3><p>商品：'+escape(target)+'；系统：'+escape(system_name)+'；数量：1；月付价格（API 原值）：'+escape(str(price.get("price")))+'；订单类型（待验证）：'+escape(order_type)+('；使用客服提供的 Ubuntu 22 全局模板；节点 9 的兼容性仍待验证' if fallback else '')+'</p><form method="post" action="/submit-order"><input type="hidden" name="token" value="'+token+'"><label><input type="checkbox" name="confirm" value="1" required style="width:auto">确认创建一笔真实订单，已阅读并同意适用服务协议及退款条款，不付款</label><button>确认创建订单（不付款）</button></form></section>'
+    return '<section><h3>确认真实下单</h3><p>商品：'+escape(target)+'；系统：'+escape(system_name)+'；数量：1；月付价格（API 原值）：'+escape(str(price.get("price")))+'；订单类型（普通云新购）：'+escape(order_type)+('；使用客服提供的 Ubuntu 22 全局模板；节点 9 的兼容性仍待验证' if fallback else '')+'</p><form method="post" action="/submit-order"><input type="hidden" name="token" value="'+token+'"><label><input type="checkbox" name="confirm" value="1" required style="width:auto">确认创建一笔真实订单，已阅读并同意适用服务协议及退款条款，不付款</label><button>确认创建订单（不付款）</button></form></section>'
+
+def reset_legacy_order_lock(form):
+    if form.get("verified",[""])[0]!="1":
+        raise RuntimeError("请先核对官方订单列表，确认上一次明确返回订单类型错误且没有生成订单")
+    with order_lock:
+        if not ORDER_MARKER.exists():
+            return "没有旧测试锁"
+        record=json.loads(ORDER_MARKER.read_text())
+        if record.get("status")!="submitted" or record.get("order_no"):
+            raise RuntimeError("已有确认订单或非旧版测试记录，不允许解除")
+        ORDER_MARKER.unlink()
+        order_preview.clear()
+    return "旧测试锁已解除，请重新准备一笔订单"
 
 def submit_order(form):
     if DRY: raise RuntimeError("DRY_RUN 禁止真实下单")
@@ -293,7 +306,7 @@ def submit_order(form):
     with order_lock:
         token=form.get("token",[""])[0]
         if not order_preview or not hmac.compare_digest(token,order_preview["token"]) or time.monotonic()>order_preview["expires"]: raise RuntimeError("请重新获取下单参数")
-        if ORDER_MARKER.exists(): raise RuntimeError("已有测试记录，请先在官网核对；禁止重复提交")
+        if ORDER_MARKER.exists(): raise RuntimeError("已有测试记录，请先在官网核对；禁止重复提交。若上次明确返回订单类型错误，请核对无订单后使用后台的旧测试锁解除功能")
         preview=dict(order_preview)
         with config_lock:
             if config["target"]!=preview["target"] or config["plan_id"]!=preview["pid"] or config["os_preference"]!=preview["os_name"] or not config["terms_confirmed"] or config["api_client"]!=preview["client"] or config["api_secret"]!=preview["secret"]: raise RuntimeError("配置已改变或未保存协议确认")
@@ -305,11 +318,16 @@ def submit_order(form):
             f.flush()
             os.fsync(f.fileno())
         order_preview.clear()
-        result=api_request("/api/storeApi/makeOrder",body=preview["payload"],credentials=True)
+        try:
+            result=api_request("/api/storeApi/makeOrder",body=preview["payload"],credentials=True)
+        except RuntimeError as exc:
+            if str(exc)=="API 返回错误代码：1；服务端消息：订单类型错误":
+                ORDER_MARKER.unlink()
+            raise
         # Do not claim success from HTTP status alone.
         if not isinstance(result,dict) or result.get("status_code") not in (0,200): raise RuntimeError("订单结果未确认，请到官网核对，不会自动重试")
         data=result.get("data")
-        number=data.get("order_no") if isinstance(data,dict) else None
+        number=data.get("order_no") if isinstance(data,dict) else (data.strip() if isinstance(data,str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}",data.strip()) else None)
         if not isinstance(number,str) or not number.strip(): return "创建订单接口返回成功，但未识别订单号；请到官网核对，未付款，未发送成功邮件。"
         try:
             lookup=api_request("/api/order/GetOrderListByUserId",body={"page_num":1,"page_size":20},credentials=True)
@@ -357,7 +375,7 @@ def page(message="", rows=""):
         broadcast = config["broadcast_confirmed"]
     with lock:
         status = dict(snapshot)
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #30363d}}td button{{margin:0;white-space:nowrap}}.catalog{{overflow-x:auto;margin-top:20px}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.3.3</span> <small>官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS["api_client"] else "未读取")}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS["api_secret"] else "未读取")}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_client"] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_secret"] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>仅保存购买计划；实际下单须遵守平台限购，当前不会创建订单。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><p>自动下单：未启用，等待官方接口参数验证。普通补货不发邮件；正式订单成功通知待接入。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section>{test_order_form()}</main></html>"""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #30363d}}td button{{margin:0;white-space:nowrap}}.catalog{{overflow-x:auto;margin-top:20px}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.3.4</span> <small>官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS["api_client"] else "未读取")}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS["api_secret"] else "未读取")}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_client"] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_secret"] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>仅保存购买计划；实际下单须遵守平台限购，当前不会创建订单。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><p>自动下单：未启用，等待官方接口参数验证。普通补货不发邮件；正式订单成功通知待接入。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section>{test_order_form()}</main></html>"""
 class Dashboard(Handler):
     def auth(self):
         password = os.getenv("ADMIN_PASSWORD", "")
@@ -467,6 +485,8 @@ class Dashboard(Handler):
                 self.html("商品查询成功", "<pre>"+escape(json.dumps(items,ensure_ascii=False,indent=2))+"</pre>")
             elif self.path == "/test-order":
                 self.html("已找到可验证的订单参数，请确认", manual_order(form))
+            elif self.path == "/reset-order-lock":
+                self.html(reset_legacy_order_lock(form))
             elif self.path == "/submit-order":
                 self.html(submit_order(form))
             elif self.path == "/test-mail":
