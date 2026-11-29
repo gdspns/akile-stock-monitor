@@ -69,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with lock:
             payload = dict(snapshot)
-        payload.update(version="v1.2.3", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
+        payload.update(version="v1.2.4", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -84,7 +84,7 @@ from html import escape
 from urllib.parse import parse_qs
 CONFIG = STATE.parent / "config.json"
 config_lock = threading.RLock()
-config = {"api_client": os.getenv("AKILE_API_CLIENT", ""), "api_secret": os.getenv("AKILE_API_SECRET", ""), "interval": INTERVAL, "enabled": True, "node_id":"9", "target":"JPIIJ-Lite", "mode":"api", "os_preference":"Ubuntu 20.04 LTS", "quantity":1}
+config = {"api_client": os.getenv("AKILE_API_CLIENT", ""), "api_secret": os.getenv("AKILE_API_SECRET", ""), "interval": INTERVAL, "enabled": True, "node_id":"9", "target":"JPIIJ-Lite", "mode":"api", "os_preference":"Ubuntu 22.04 LTS", "quantity":1}
 from urllib.parse import urlencode
 API_BASE = "https://api.akile.ai/api/v1"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -92,7 +92,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 def api_request(path, params=None, body=None, credentials=False):
     url = API_BASE + path + (("?" + urlencode(params)) if params else "")
-    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.2.3"}
+    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.2.4"}
     if credentials:
         with config_lock:
             client, secret = config["api_client"], config["api_secret"]
@@ -179,7 +179,7 @@ def page(message="", rows=""):
         quantity = int(config["quantity"])
     with lock:
         status = dict(snapshot)
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.2.3</span> <small>官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password"><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password"><label>节点 ID</label><input name="node_id" value="{node}" required><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>仅保存购买计划；实际下单须遵守平台限购，当前不会创建订单。</small><p>自动下单：未启用，等待官方接口参数验证。普通补货不发邮件；正式订单成功通知待接入。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/products"><button>获取当前节点商品列表</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section></main></html>"""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.2.4</span> <small>官方 API 查询 · 不自动付款</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section><section><h2>监控设置</h2><p>{escape(message)}</p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password"><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password"><label>节点 ID</label><input name="node_id" value="{node}" required><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少60）</label><input type="number" name="interval" min="60" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>仅保存购买计划；实际下单须遵守平台限购，当前不会创建订单。</small><p>自动下单：未启用，等待官方接口参数验证。普通补货不发邮件；正式订单成功通知待接入。</p><p>自动付款：关闭。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/products"><button>获取当前节点商品列表</button></form>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section></main></html>"""
 class Dashboard(Handler):
     def auth(self):
         password = os.getenv("ADMIN_PASSWORD", "")
@@ -238,7 +238,7 @@ class Dashboard(Handler):
                 if not 60 <= interval <= 3600:
                     raise ValueError()
                 quantity = int(form.get("quantity", ["1"])[0])
-                os_preference = form.get("os_preference", ["Ubuntu 20.04 LTS"])[0].strip()
+                os_preference = form.get("os_preference", ["Ubuntu 22.04 LTS"])[0].strip()
                 if not 1 <= quantity <= 100 or not os_preference or len(os_preference) > 100:
                     raise ValueError("Invalid purchase preferences")
                 with config_lock:
