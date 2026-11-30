@@ -5,7 +5,7 @@ from pathlib import Path
 import monitor
 
 URL = os.getenv("MONITOR_URL", monitor.DEFAULT_URL)
-INTERVAL = max(10, min(3600, int(os.getenv("CHECK_INTERVAL_SECONDS", "10"))))
+INTERVAL = max(1, min(3600, int(os.getenv("CHECK_INTERVAL_SECONDS", "3"))))
 interval_wake = threading.Event()
 STATE = Path(os.getenv("STATE_FILE", "/data/state.json"))
 PORT = int(os.getenv("PORT", "8080"))
@@ -24,6 +24,36 @@ def save(data):
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False))
     tmp.replace(STATE)
+
+RESTOCK_FILE = STATE.parent / "restock_history.json"
+restock_lock = threading.Lock()
+
+def restock_read():
+    if not RESTOCK_FILE.exists():
+        return {"last":{},"events":[]}
+    return json.loads(RESTOCK_FILE.read_text())
+
+def record_stock(product,node,plan,status,checked):
+    # Track each exact monitored product independently, and atomically store the event and baseline.
+    key=json.dumps([product,str(node),str(plan)],ensure_ascii=False)
+    with restock_lock:
+        data=restock_read()
+        old=data["last"].get(key)
+        if old==status: return
+        if old=="sold_out" and status=="in_stock":
+            data["events"].append({"time":checked,"product":product,"plan_id":str(plan)})
+        data["last"][key]=status
+        RESTOCK_FILE.parent.mkdir(parents=True,exist_ok=True)
+        tmp=RESTOCK_FILE.with_suffix(".tmp")
+        with tmp.open("w") as f:
+            json.dump(data,f,ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(RESTOCK_FILE)
+
+def restock_history():
+    with restock_lock:
+        return [e for e in reversed(restock_read()["events"]) if e.get("product")=="JPIIJ-Lite" and e.get("plan_id")=="826"]
 
 runtime = {"phase":"starting","heartbeat":0,"next":0,"logs":[]}
 def beat(phase, message=None, delay=0):
@@ -52,6 +82,13 @@ def worker():
             if mode == "web":
                 target, node = monitor.PRODUCT, "9"
             checked = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+            if mode=="api":
+                with lock:
+                    observed_plan=snapshot.get("observed_plan")
+                    observed_node=snapshot.get("observed_node")
+                    observed_product=snapshot.get("observed_product")
+                if observed_product==target and observed_plan is not None:
+                    record_stock(target,observed_node,observed_plan,current,checked)
             with lock:
                 data = dict(snapshot)
             old = data["status"] if data.get("product") == target and data.get("node_id") == node and data.get("mode") == mode else "unknown"
@@ -74,6 +111,12 @@ def worker():
                 snapshot["error"] = str(exc)
             print("[ERROR]", str(exc), flush=True)
             delay = min(3600, max(interval, delay * 2, 60 if getattr(exc,"code",None)==429 else 10))
+            if getattr(exc,"code",None)==429:
+                retry=getattr(exc,"headers",{}).get("Retry-After","")
+                try:
+                    delay=max(delay,int(retry))
+                except (ValueError,TypeError):
+                    pass
             beat("error","检测异常："+str(exc)[:200],delay)
         with lock:
             backing_off=runtime["phase"]=="error"
@@ -90,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with lock:
             payload = dict(snapshot)
-        payload.update(version="v1.4.2", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
+        payload.update(version="v1.4.3", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -113,7 +156,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 def api_request(path, params=None, body=None, credentials=False):
     url = API_BASE + path + (("?" + urlencode(params)) if params else "")
-    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.4.2"}
+    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.4.3"}
     if credentials:
         with config_lock:
             client, secret = config["api_client"], config["api_secret"]
@@ -209,6 +252,9 @@ def api_stock():
         raise RuntimeError("目标套餐不存在、重名、库存不明确或为预售，请从全部商品列表重新选择")
     with lock:
         snapshot["stock"]=items[0]["stock"]
+        snapshot["observed_plan"]=str(items[0]["id"])
+        snapshot["observed_node"]=items[0].get("node_id","")
+        snapshot["observed_product"]=items[0]["plan_name"]
     return "in_stock" if items[0]["stock"]>0 else "sold_out"
 
 def catalog_html(items):
@@ -406,7 +452,7 @@ def live_state():
         interval=config["interval"]
     orders=j.get("orders",[])
     uncertain=any(o.get("state") not in ("created","paid") for o in orders)
-    return {"interval":interval,"active":bool(j.get("active")),"quantity":j.get("quantity",0),"cap":j.get("cap",0),"budget":j.get("budget",0),"pay":bool(j.get("pay")),"message":j.get("message","尚未启动"),"created":sum(o.get("state") in ("created","paid") for o in orders),"paid":sum(o.get("state")=="paid" for o in orders),"spent":sum(o.get("amount",0) for o in orders if o.get("state")=="paid"),"uncertain":uncertain,"stock":s.get("stock"),"product":s.get("product"),"lastCheck":s.get("lastCheck"),"error":s.get("error"),"phase":rt["phase"],"heartbeat":rt["heartbeat"],"next":rt["next"],"logs":rt["logs"],"now":time.time()}
+    return {"restocks":restock_history(),"interval":interval,"active":bool(j.get("active")),"quantity":j.get("quantity",0),"cap":j.get("cap",0),"budget":j.get("budget",0),"pay":bool(j.get("pay")),"message":j.get("message","尚未启动"),"created":sum(o.get("state") in ("created","paid") for o in orders),"paid":sum(o.get("state")=="paid" for o in orders),"spent":sum(o.get("amount",0) for o in orders if o.get("state")=="paid"),"uncertain":uncertain,"stock":s.get("stock"),"product":s.get("product"),"lastCheck":s.get("lastCheck"),"error":s.get("error"),"phase":rt["phase"],"heartbeat":rt["heartbeat"],"next":rt["next"],"logs":rt["logs"],"now":time.time()}
 
 def auto_panel():
     j=auto_read()
@@ -420,7 +466,7 @@ def auto_panel():
     cap=j.get("cap",2499)/100
     budget=j.get("budget",2499)/100
     details=escape(json.dumps(j.get("orders",[]),ensure_ascii=False,indent=2))
-    return f"""<section id="auto-task"><h2>自动购买任务</h2><div id="live-banner" class="live-banner {css}"><span class="status-dot"></span><strong id="live-title">{state}</strong><small id="live-phase"></small></div><div class="live-grid"><div>当前商品<strong>JPIIJ-Lite · 826</strong></div><div>建单 / 已付款 / 目标<strong id="live-progress">{s['created']} / {s['paid']} / {qty}</strong></div><div>最高单价 / 总预算<strong id="live-budget">¥{cap:.2f} / ¥{budget:.2f}</strong></div><div>自动余额付款<strong id="live-pay">{'开启' if j.get('pay') else '关闭'}</strong></div><div>已确认支付<strong id="live-spent">¥{s['spent']/100:.2f}</strong></div><div>检测间隔<strong id="live-interval">{s["interval"]} 秒</strong></div><div>当前库存<strong id="live-stock">等待检测</strong></div><div>最后心跳<strong id="live-heartbeat">等待连接</strong></div><div>下次检测<strong id="live-next">等待连接</strong></div><div>最后检测<strong id="live-check">{escape(str(s.get('lastCheck') or '尚未检测'))}</strong></div></div><p id="live-message">{escape(str(s['message']))}</p><p id="live-error"></p><small id="live-connection">实时连接中，每 3 秒只读刷新，不会重新下单。</small><form method="post" action="/auto-start"><fieldset id="start-fields" {disabled}><label>商品（固定 JPIIJ-Lite / Ubuntu 22 / 月付）</label><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="{qty}" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="{cap:.2f}" required><label>本任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="{budget:.2f}" required><label><input type="checkbox" name="pay" value="1" style="width:auto" {'checked' if active and j.get('pay') else ''}> 自动账户余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我已核对历史订单、同意服务协议和限购规则，并授权本任务按以上数量及预算自动创建订单及所选付款方式</label><button>启动新任务</button></fieldset></form><form method="post" action="/interval"><label>仅修改检测间隔（秒，10–3600）</label><input type="number" name="interval" min="10" max="3600" value="{s["interval"]}" required><button>保存检测间隔</button></form><form method="post" action="/auto-stop"><button>停止自动购买</button></form><h3>最近检测日志（最近10条）</h3><pre id="live-logs">等待实时日志</pre><details><summary>任务订单记录</summary><pre>{details}</pre></details><small>异常订单不会自动清理，以免重复扣款；停止按钮需等待在途请求结束。</small></section>"""
+    return f"""<section id="auto-task"><h2>自动购买任务</h2><div id="live-banner" class="live-banner {css}"><span class="status-dot"></span><strong id="live-title">{state}</strong><small id="live-phase"></small></div><div class="live-grid"><div>当前商品<strong>JPIIJ-Lite · 826</strong></div><div>建单 / 已付款 / 目标<strong id="live-progress">{s['created']} / {s['paid']} / {qty}</strong></div><div>最高单价 / 总预算<strong id="live-budget">¥{cap:.2f} / ¥{budget:.2f}</strong></div><div>自动余额付款<strong id="live-pay">{'开启' if j.get('pay') else '关闭'}</strong></div><div>已确认支付<strong id="live-spent">¥{s['spent']/100:.2f}</strong></div><div>检测间隔<strong id="live-interval">{s["interval"]} 秒</strong></div><div>当前库存<strong id="live-stock">等待检测</strong></div><div>最后心跳<strong id="live-heartbeat">等待连接</strong></div><div>下次检测<strong id="live-next">等待连接</strong></div><div>最后检测<strong id="live-check">{escape(str(s.get('lastCheck') or '尚未检测'))}</strong></div></div><p id="live-message">{escape(str(s['message']))}</p><p id="live-error"></p><small id="live-connection">实时连接中，每 3 秒只读刷新，不会重新下单。</small><form method="post" action="/auto-start"><fieldset id="start-fields" {disabled}><label>商品（固定 JPIIJ-Lite / Ubuntu 22 / 月付）</label><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="{qty}" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="{cap:.2f}" required><label>本任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="{budget:.2f}" required><label><input type="checkbox" name="pay" value="1" style="width:auto" {'checked' if active and j.get('pay') else ''}> 自动账户余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我已核对历史订单、同意服务协议和限购规则，并授权本任务按以上数量及预算自动创建订单及所选付款方式</label><button>启动新任务</button></fieldset></form><form method="post" action="/interval"><label>仅修改检测间隔（秒，1–3600）</label><input type="number" name="interval" min="1" max="3600" value="{s["interval"]}" required><button>保存检测间隔</button></form><form method="post" action="/auto-stop"><button>停止自动购买</button></form><h3>JPIIJ-Lite 补货历史（北京时间）</h3><p><small>只记录观察到的无货→有货时间，与是否下单或付款无关；首次检测有货不视作确认补货。服务重启保留历史。</small></p><pre id="restock-history">等待读取补货记录</pre><h3>最近检测日志（最近10条）</h3><pre id="live-logs">等待实时日志</pre><details><summary>任务订单记录</summary><pre>{details}</pre></details><small>异常订单不会自动清理，以免重复扣款；停止按钮需等待在途请求结束。</small></section>"""
 
 def auto_start(form):
     if DRY: raise RuntimeError("DRY_RUN 禁止真实购买")
@@ -558,6 +604,12 @@ def load_config():
     if CONFIG.exists():
         config.update(json.loads(CONFIG.read_text()))
     config.pop("api_key", None)
+    if not config.get("interval_migrated_142_to_143"):
+        if auto_read().get("active"):
+            config["interval"]=3
+        config["interval_migrated_142_to_143"]=True
+        config["interval_migrated_141_to_142"]=True
+        persist_config()
     # One-time migration of the running task requested by the administrator.
     # Do not modify the purchase journal, quantity, budget, payment flag or authorization.
     if not config.get("interval_migrated_141_to_142"):
@@ -592,7 +644,7 @@ def page(message="", rows=""):
         broadcast = config["broadcast_confirmed"]
     with lock:
         status = dict(snapshot)
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><script src="/live.js" defer></script><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #30363d}}td button{{margin:0;white-space:nowrap}}.catalog{{overflow-x:auto;margin-top:20px}}.live-banner{{display:flex;gap:12px;align-items:center;padding:18px;border:1px solid #30363d;border-radius:10px}}.live-banner.running{{border-color:#238636;background:#102619;color:#56d364}}.live-banner.warning{{border-color:#f85149;color:#ff7b72}}.status-dot{{width:12px;height:12px;background:#8b949e;border-radius:50%;flex-shrink:0}}.running .status-dot{{background:#3fb950;animation:pulse 1.8s infinite}}.warning .status-dot{{background:#f85149}}@keyframes pulse{{0%,100%{{box-shadow:0 0 0 0 #3fb95070}}50%{{box-shadow:0 0 0 9px #3fb95000}}}}.live-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px;margin-top:14px}}.live-grid div{{background:#0d1117;padding:12px;border-radius:8px;color:#a2afc0;font-size:13px}}.live-grid strong{{display:block;color:#e6edf3;font-size:16px;margin-top:6px}}fieldset{{border:0;padding:0;margin:0;min-width:0}}fieldset:disabled{{opacity:.45}}#live-error{{color:#ff7b72}}@media(prefers-reduced-motion:reduce){{.running .status-dot{{animation:none}}}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.4.2</span> <small>官方 API · 自动购买需单独授权</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section>{auto_panel()}<section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS["api_client"] else "未读取")}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS["api_secret"] else "未读取")}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_client"] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_secret"] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少10）</label><input type="number" name="interval" min="10" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>正式购买数量及预算在自动购买任务中设置。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><p>自动下单及余额付款需在独立任务中授权。普通补货不发邮件。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><details><summary>高级诊断</summary><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form></details>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section><details><summary>旧版手动测试（仅诊断）</summary>{test_order_form()}</details></main></html>"""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><script src="/live.js" defer></script><title>Akile 库存监控</title><style>body{{font:16px system-ui;background:#0d1117;color:#e6edf3;color-scheme:dark;margin:0}}main{{max-width:780px;margin:auto;padding:24px}}section{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;margin:16px 0}}label{{display:block;margin:16px 0 6px}}input,select,button{{box-sizing:border-box;padding:12px;border:1px solid #3d4654;background:#0d1117;color:#e6edf3;border-radius:7px;font:inherit}}input,select{{width:100%}}button{{background:#225cc7;color:white;margin-top:16px;cursor:pointer}}small{{color:#a2afc0}}a{{color:#79b8ff}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1117;border:1px solid #30363d;padding:16px;border-radius:8px}}.version{{display:inline-block;border:1px solid #395574;border-radius:6px;padding:5px 10px;color:#a8ceff;font-weight:700}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #30363d}}td button{{margin:0;white-space:nowrap}}.catalog{{overflow-x:auto;margin-top:20px}}.live-banner{{display:flex;gap:12px;align-items:center;padding:18px;border:1px solid #30363d;border-radius:10px}}.live-banner.running{{border-color:#238636;background:#102619;color:#56d364}}.live-banner.warning{{border-color:#f85149;color:#ff7b72}}.status-dot{{width:12px;height:12px;background:#8b949e;border-radius:50%;flex-shrink:0}}.running .status-dot{{background:#3fb950;animation:pulse 1.8s infinite}}.warning .status-dot{{background:#f85149}}@keyframes pulse{{0%,100%{{box-shadow:0 0 0 0 #3fb95070}}50%{{box-shadow:0 0 0 9px #3fb95000}}}}.live-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px;margin-top:14px}}.live-grid div{{background:#0d1117;padding:12px;border-radius:8px;color:#a2afc0;font-size:13px}}.live-grid strong{{display:block;color:#e6edf3;font-size:16px;margin-top:6px}}fieldset{{border:0;padding:0;margin:0;min-width:0}}fieldset:disabled{{opacity:.45}}#live-error{{color:#ff7b72}}@media(prefers-reduced-motion:reduce){{.running .status-dot{{animation:none}}}}</style><main><h1>Akile 库存监控中心</h1><span class="version">v1.4.3</span> <small>官方 API · 自动购买需单独授权</small><section><h2>实时状态</h2><p>商品：{escape(str(status.get('product')))}　库存：{escape(str(status.get('status')))}　数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount',0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section>{auto_panel()}<section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS["api_client"] else "未读取")}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS["api_secret"] else "未读取")}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_client"] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS["api_secret"] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode=='api' else ''}>官方 API</option><option value="web" {'selected' if mode=='web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少1）</label><input type="number" name="interval" min="1" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>正式购买数量及预算在自动购买任务中设置。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><p>自动下单及余额付款需在独立任务中授权。普通补货不发邮件。</p><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><details><summary>高级诊断</summary><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form></details>{rows}<form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section><details><summary>旧版手动测试（仅诊断）</summary>{test_order_form()}</details></main></html>"""
 class Dashboard(Handler):
     def auth(self):
         password = os.getenv("ADMIN_PASSWORD", "")
@@ -631,7 +683,7 @@ class Dashboard(Handler):
             self.wfile.write(body)
             return
         if self.path == "/live.js":
-            body="(()=>{let last=null;let received=0;const el=id=>document.getElementById(id);const put=(id,v)=>{const n=el(id);if(n)n.textContent=v};const money=n=>'¥'+(Number(n||0)/100).toFixed(2);const fmt=t=>new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});function draw(){if(!last)return;const s=last;const now=s.now+(Date.now()-received)/1000;const age=s.heartbeat?Math.max(0,Math.floor(now-s.heartbeat)):null;const stale=age===null||age>Math.max(90,s.next?s.next-s.heartbeat+30:180);const failed=s.phase==='error'||s.uncertain||(!s.active&&String(s.message).startsWith('已暂停'));const live=s.active&&!stale&&!failed&&s.phase!=='disabled';const title=failed?'异常 / 暂停':s.active?(live?'监控运行中':'任务已启动 · 等待心跳'):(s.quantity&&s.created>=s.quantity?'任务已完成':'自动任务已停止');el('live-banner').className='live-banner '+(failed?'warning':live?'running':'stopped');put('live-title',title);put('live-phase',({checking:'正在检测库存',waiting:'等待下一轮',ordering:'正在建单',paying:'处理付款',disabled:'库存监控关闭',error:'检测异常',starting:'服务启动中'})[s.phase]||'');put('live-interval',s.interval+' 秒');put('live-progress',s.created+' / '+s.paid+' / '+s.quantity);put('live-budget',money(s.cap)+' / '+money(s.budget));put('live-pay',s.pay?'开启':'关闭');put('live-spent',money(s.spent));put('live-stock',s.product==='JPIIJ-Lite'&&s.stock!==null?s.stock:'等待检测');put('live-heartbeat',age===null?'尚无心跳':age+' 秒前');put('live-next',s.next?Math.max(0,Math.ceil(s.next-now))+' 秒后':'当前正在处理或未启用');put('live-check',s.lastCheck||'尚未检测');put('live-message',s.message);put('live-error',s.error||'');put('live-logs',s.logs.map(x=>fmt(x.time)+'  '+x.text).join('\\\\n')||'暂无日志');el('start-fields').disabled=s.active||s.uncertain;}async function poll(){try{const r=await fetch('/live-status',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();last=await r.json();received=Date.now();draw();put('live-connection','实时连接正常 · 每3秒只读更新');}catch(e){last=null;el('live-banner').className='live-banner warning';put('live-title','状态连接中断');put('live-connection','无法读取服务器状态，不能据此判断任务是否停止');el('start-fields').disabled=true;}finally{setTimeout(poll,3000)}}if(el('live-banner')){poll();setInterval(draw,1000)}})();".encode()
+            body="(()=>{let last=null;let received=0;const el=id=>document.getElementById(id);const put=(id,v)=>{const n=el(id);if(n)n.textContent=v};const money=n=>'¥'+(Number(n||0)/100).toFixed(2);const fmt=t=>new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});function draw(){if(!last)return;const s=last;const now=s.now+(Date.now()-received)/1000;const age=s.heartbeat?Math.max(0,Math.floor(now-s.heartbeat)):null;const stale=age===null||age>Math.max(90,s.next?s.next-s.heartbeat+30:180);const failed=s.phase==='error'||s.uncertain||(!s.active&&String(s.message).startsWith('已暂停'));const live=s.active&&!stale&&!failed&&s.phase!=='disabled';const title=failed?'异常 / 暂停':s.active?(live?'监控运行中':'任务已启动 · 等待心跳'):(s.quantity&&s.created>=s.quantity?'任务已完成':'自动任务已停止');el('live-banner').className='live-banner '+(failed?'warning':live?'running':'stopped');put('live-title',title);put('live-phase',({checking:'正在检测库存',waiting:'等待下一轮',ordering:'正在建单',paying:'处理付款',disabled:'库存监控关闭',error:'检测异常',starting:'服务启动中'})[s.phase]||'');put('live-interval',s.interval+' 秒');put('live-progress',s.created+' / '+s.paid+' / '+s.quantity);put('live-budget',money(s.cap)+' / '+money(s.budget));put('live-pay',s.pay?'开启':'关闭');put('live-spent',money(s.spent));put('live-stock',s.product==='JPIIJ-Lite'&&s.stock!==null?s.stock:'等待检测');put('live-heartbeat',age===null?'尚无心跳':age+' 秒前');put('live-next',s.next?Math.max(0,Math.ceil(s.next-now))+' 秒后':'当前正在处理或未启用');put('live-check',s.lastCheck||'尚未检测');put('live-message',s.message);put('live-error',s.error||'');put('restock-history',(s.restocks||[]).map(x=>new Date(x.time).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})).join('\\n')||'暂无补货记录');put('live-logs',s.logs.map(x=>fmt(x.time)+'  '+x.text).join('\\\\n')||'暂无日志');el('start-fields').disabled=s.active||s.uncertain;}async function poll(){try{const r=await fetch('/live-status',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();last=await r.json();received=Date.now();draw();put('live-connection','实时连接正常 · 每3秒只读更新');}catch(e){last=null;el('live-banner').className='live-banner warning';put('live-title','状态连接中断');put('live-connection','无法读取服务器状态，不能据此判断任务是否停止');el('start-fields').disabled=true;}finally{setTimeout(poll,3000)}}if(el('live-banner')){poll();setInterval(draw,1000)}})();".encode()
             self.send_response(200)
             self.send_header("Content-Type","application/javascript; charset=utf-8")
             self.send_header("Cache-Control","no-store")
@@ -663,8 +715,8 @@ class Dashboard(Handler):
                 return
             form = parse_qs(self.rfile.read(size).decode())
             if self.path == "/save":
-                interval = int(form.get("interval", ["10"])[0])
-                if not 10 <= interval <= 3600:
+                interval = int(form.get("interval", ["3"])[0])
+                if not 1 <= interval <= 3600:
                     raise ValueError()
                 quantity = int(form.get("quantity", ["1"])[0])
                 os_preference = form.get("os_preference", ["Ubuntu 22.04 LTS"])[0].strip()
@@ -685,8 +737,8 @@ class Dashboard(Handler):
                 interval_wake.set()
                 self.html("设置已保存")
             elif self.path == "/interval":
-                interval=int(form.get("interval",["10"])[0])
-                if not 10<=interval<=3600: raise RuntimeError("检测间隔须为10至3600秒")
+                interval=int(form.get("interval",["3"])[0])
+                if not 1<=interval<=3600: raise RuntimeError("检测间隔须为1至3600秒")
                 with config_lock:
                     config["interval"]=interval
                     persist_config()
