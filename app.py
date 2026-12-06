@@ -7,7 +7,10 @@ import monitor
 URL = os.getenv("MONITOR_URL", monitor.DEFAULT_URL)
 INTERVAL = max(1, min(3600, int(os.getenv("CHECK_INTERVAL_SECONDS", "3"))))
 interval_wake = threading.Event()
-STATE = Path(os.getenv("STATE_FILE", "/data/state.json"))
+# MiniPaaS mounts the application's persistent volume at /app/data.  Keep
+# runtime settings and purchase journals there so a rollout does not discard
+# them with the old container filesystem.
+STATE = Path(os.getenv("STATE_FILE", "/app/data/state.json"))
 PORT = int(os.getenv("PORT", "8080"))
 DRY = os.getenv("DRY_RUN") == "1"
 lock = threading.Lock()
