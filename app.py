@@ -133,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with lock:
             payload = dict(snapshot)
-        payload.update(version="v1.4.3", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
+        payload.update(version="v1.4.4", service="akile-stock-monitor", checkIntervalSeconds=INTERVAL, dryRun=DRY, ok=not bool(payload["error"]))
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -156,7 +156,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 def api_request(path, params=None, body=None, credentials=False):
     url = API_BASE + path + (("?" + urlencode(params)) if params else "")
-    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.4.3"}
+    headers = {"Accept":"application/json","User-Agent":"akile-stock-monitor/1.4.4"}
     if credentials:
         with config_lock:
             client, secret = config["api_client"], config["api_secret"]
@@ -553,7 +553,9 @@ def auto_tick():
             with config_lock:
                 detail=get_order(number)
                 amount=detail.get("order_price")
-                if type(amount) is not int or not 0<amount<=limit or detail.get("order_status")!=1:
+                # Akile currently returns order_status as a JSON string ("1"/"2").
+                # Normalize it so a valid unpaid order reaches the balance-pay call.
+                if type(amount) is not int or not 0<amount<=limit or str(detail.get("order_status"))!="1":
                     raise RuntimeError("实际订单金额或状态异常，未发起付款")
                 o["amount"]=amount
                 o["id"]=detail["id"]
@@ -576,7 +578,7 @@ def auto_tick():
                         detail=get_order(number)
                     if detail["id"]!=o["id"] or detail.get("order_price")!=amount:
                         raise RuntimeError("付款订单不匹配")
-                    if detail.get("order_status")==2:
+                    if str(detail.get("order_status"))=="2":
                         beat("paying","已确认付款："+number)
                         o["state"]="paid"
                         auto_write(j)
@@ -587,7 +589,7 @@ def auto_tick():
                         except Exception:
                             j["message"]="已确认付款，但邮件发送失败"
                         break
-                    if detail.get("order_status")!=1: raise RuntimeError("订单状态异常")
+                    if str(detail.get("order_status"))!="1": raise RuntimeError("订单状态异常")
                     time.sleep(3)
                 else: raise RuntimeError("付款确认超时，禁止再次扣款")
             if len(orders)>=j["quantity"]:
