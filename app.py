@@ -70,8 +70,10 @@ def beat(phase, message=None, delay=0):
         if message:
             runtime["logs"]=(runtime["logs"]+[{"time":time.time(),"text":message}])[-10:]
 
+monitor_due = 0.0
+
 def worker():
-    delay = INTERVAL
+    global monitor_due
     while True:
         with config_lock:
             enabled = config["enabled"]
@@ -88,37 +90,52 @@ def worker():
                         task_beat(t["id"], "disabled")
             time.sleep(2)
             continue
+        now = time.monotonic()
+        wake = max(0.2, min(3600, interval))
         rows = None
         try:
             active_tasks = [t for t in tasks_read()["tasks"] if t.get("active")]
-            if (enabled and mode == "api") or active_tasks:
-                # One catalog read per cycle is shared by the monitor and all tasks.
-                rows = all_products(force=True)
-            if enabled:
-                beat("checking")
-                if mode == "api":
-                    current = api_stock(target, plan_id, rows)
-                else:
-                    current = monitor.check(URL)
-                    target, node = monitor.PRODUCT, "9"
-                checked = now_bj()
-                if mode == "api":
-                    with lock:
-                        observed = (snapshot.get("observed_product"), snapshot.get("observed_plan"), snapshot.get("observed_node"))
-                    if observed[0] == target and observed[1] is not None:
-                        record_stock(target, observed[2], observed[1], current, checked)
-                with lock:
-                    data = dict(snapshot)
-                old = data["status"] if data.get("product") == target and data.get("node_id") == node and data.get("mode") == mode else "unknown"
-                if old == "sold_out" and current == "in_stock":
-                    print("[RESTOCK]", target, "有货（不发送补货邮件）", flush=True)
-                data.update(status=current, lastCheck=checked, error=None, url=URL, product=target, node_id=node, mode=mode)
-                save(data)
-                with lock:
-                    snapshot.update(data)
-                print("[CHECK]", checked, old, "->", current, flush=True)
-                beat("checking", target + "：库存 " + str(data.get("stock", "未知")) + " / " + ("有货" if current == "in_stock" else "无货"))
+            need_global = now >= monitor_due
+            due = []
             for task in active_tasks:
+                tid = task["id"]
+                ti = task_interval(task.get("interval"), interval)
+                rt = task_runtime.setdefault(tid, {"phase": "starting", "heartbeat": 0, "next": 0, "logs": []})
+                due_at = rt.get("next_due", 0)
+                if now >= due_at:
+                    due.append((task, ti))
+                else:
+                    wake = min(wake, max(0.2, due_at - now))
+            if need_global or due:
+                # One catalog read per cycle is shared by the monitor and all due tasks.
+                if (need_global and mode == "api") or due:
+                    rows = all_products(force=True)
+                if need_global:
+                    beat("checking")
+                    if mode == "api":
+                        current = api_stock(target, plan_id, rows)
+                    else:
+                        current = monitor.check(URL)
+                        target, node = monitor.PRODUCT, "9"
+                    checked = now_bj()
+                    if mode == "api":
+                        with lock:
+                            observed = (snapshot.get("observed_product"), snapshot.get("observed_plan"), snapshot.get("observed_node"))
+                        if observed[0] == target and observed[1] is not None:
+                            record_stock(target, observed[2], observed[1], current, checked)
+                    with lock:
+                        data = dict(snapshot)
+                    old = data["status"] if data.get("product") == target and data.get("node_id") == node and data.get("mode") == mode else "unknown"
+                    if old == "sold_out" and current == "in_stock":
+                        print("[RESTOCK]", target, "有货（不发送补货邮件）", flush=True)
+                    data.update(status=current, lastCheck=checked, error=None, url=URL, product=target, node_id=node, mode=mode)
+                    save(data)
+                    with lock:
+                        snapshot.update(data)
+                    print("[CHECK]", checked, old, "->", current, flush=True)
+                    beat("checking", target + "：库存 " + str(data.get("stock", "未知")) + " / " + ("有货" if current == "in_stock" else "无货"))
+                    monitor_due = time.monotonic() + interval
+            for task, ti in due:
                 tid = task["id"]
                 try:
                     item = stock_rows(task.get("target", ""), task.get("plan_id", ""), rows)
@@ -126,34 +143,37 @@ def worker():
                     checked = now_bj()
                     record_stock(item["plan_name"], item.get("node_id", ""), item["id"], current, checked)
                     t = tasks_update(tid, stock=item["stock"], lastCheck=checked, error=None)
-                    task_beat(tid, "checking", t["target"] + "：库存 " + str(item["stock"]), interval)
+                    task_beat(tid, "checking", t["target"] + "：库存 " + str(item["stock"]), ti)
                     if current == "in_stock":
                         task_tick(tid)
-                    task_beat(tid, "waiting", delay=interval)
+                    task_runtime.setdefault(tid, {})["next_due"] = time.monotonic() + ti
+                    task_beat(tid, "waiting", delay=ti)
+                    wake = min(wake, ti)
                 except Exception as exc:
+                    task_runtime.setdefault(tid, {})["next_due"] = time.monotonic() + max(ti, 10)
                     tasks_update(tid, error=str(exc)[:300])
-                    task_beat(tid, "error", "检测异常：" + str(exc)[:200], interval)
+                    task_beat(tid, "error", "检测异常：" + str(exc)[:200], max(ti, 10))
                     print("[TASK_ERROR]", tid, str(exc), flush=True)
-            delay = interval
-            beat("waiting", delay=delay)
         except Exception as exc:
             with lock:
                 snapshot["error"] = str(exc)
             print("[ERROR]", str(exc), flush=True)
-            delay = min(3600, max(interval, delay * 2, 60 if getattr(exc, "code", None) == 429 else 10))
+            backoff = min(3600, max(interval, wake * 2, 60 if getattr(exc, "code", None) == 429 else 10))
             if getattr(exc, "code", None) == 429:
                 retry = getattr(exc, "headers", {}).get("Retry-After", "")
                 try:
-                    delay = max(delay, int(retry))
+                    backoff = max(backoff, int(retry))
                 except (ValueError, TypeError):
                     pass
-            beat("error", "检测异常：" + str(exc)[:200], delay)
+            monitor_due = time.monotonic() + backoff
+            beat("error", "检测异常：" + str(exc)[:200], backoff)
+            wake = backoff
         with lock:
             backing_off = runtime["phase"] == "error"
         if backing_off:
-            time.sleep(delay)
+            time.sleep(wake)
         else:
-            interval_wake.wait(delay)
+            interval_wake.wait(wake)
         interval_wake.clear()
 
 class Handler(BaseHTTPRequestHandler):
@@ -477,6 +497,18 @@ def cents(value):
         raise ValueError("金额必须为正数，最多两位小数")
     return int(n)
 
+def task_interval(value, default=None):
+    raw = default if value in (None, "", []) else value
+    if isinstance(raw, list):
+        raw = raw[0] if raw else default
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise RuntimeError("检测间隔须为 1–3600 秒的整数")
+    if not 1 <= n <= 3600:
+        raise RuntimeError("检测间隔须为 1–3600 秒")
+    return n
+
 def now_bj():
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
 
@@ -544,6 +576,7 @@ def migrate_tasks():
             "plan_id": str(old.get("plan_id") or "826"),
             "node_id": str(old.get("node_id") or "9"),
             "os_preference": "Ubuntu 22.04 LTS",
+            "interval": task_interval(None, config.get("interval", INTERVAL)),
             "quantity": int(old.get("quantity", 1)),
             "cap": int(old.get("cap", 2499)),
             "budget": int(old.get("budget", 2499)),
@@ -571,6 +604,7 @@ def task_state(t):
         "plan_id": str(t.get("plan_id", "")),
         "node_id": str(t.get("node_id", "")),
         "os_preference": t.get("os_preference", ""),
+        "interval": task_interval(t.get("interval"), INTERVAL),
         "quantity": int(t.get("quantity", 1)),
         "cap": int(t.get("cap", 2499)),
         "budget": int(t.get("budget", 2499)),
@@ -646,13 +680,13 @@ def task_card(t):
     budget = s["budget"] / 100
     details = escape(json.dumps(t.get("orders", []), ensure_ascii=False, indent=2))
     archive_box = '<label><input type="checkbox" name="archive" value="1" style="width:auto" required> 我已核对订单；删除时归档记录（task_archive.json）</label>' if t.get("orders") else ""
-    edit_box = f"""<details class="edit-box"><summary class="edit-summary">编辑 / 修改任务</summary><form method="post" action="/task-update"><fieldset {disabled}><input type="hidden" name="task_id" value="{tid}"><label>任务名称</label><input name="name" value="{name}" maxlength="60"><label>商品名称</label><input name="target" value="{target}" required maxlength="100"><label>套餐 ID</label><input name="plan_id" value="{plan}" required inputmode="numeric"><label>节点 ID（留空自动识别）</label><input name="node_id" value="{node_value}" inputmode="numeric"><label>操作系统偏好</label><input name="os_preference" value="{os_value}" maxlength="100" required><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="{qty}" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="{cap:.2f}" required><label>任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="{budget:.2f}" required><label><input type="checkbox" name="pay" value="1" style="width:auto" {'checked' if s['pay'] else ''}> 自动账户余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我确认修改，并重新授权本任务按新参数自动下单</label><button>保存修改</button></fieldset></form></details>"""
+    edit_box = f"""<details class="edit-box"><summary class="edit-summary">编辑 / 修改任务</summary><form method="post" action="/task-update"><fieldset {disabled}><input type="hidden" name="task_id" value="{tid}"><label>任务名称</label><input name="name" value="{name}" maxlength="60"><label>商品名称</label><input name="target" value="{target}" required maxlength="100"><label>套餐 ID</label><input name="plan_id" value="{plan}" required inputmode="numeric"><label>节点 ID（留空自动识别）</label><input name="node_id" value="{node_value}" inputmode="numeric"><label>操作系统偏好</label><input name="os_preference" value="{os_value}" maxlength="100" required><label>检测间隔（秒，1–3600；仅本任务）</label><input type="number" name="interval" min="1" max="3600" value="{s['interval']}" required><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="{qty}" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="{cap:.2f}" required><label>任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="{budget:.2f}" required><label><input type="checkbox" name="pay" value="1" style="width:auto" {'checked' if s['pay'] else ''}> 自动账户余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我确认修改，并重新授权本任务按新参数自动下单</label><button>保存修改</button></fieldset></form></details>"""
     return f"""<article class="task-card" id="task-{tid}">
 <div class="task-head"><h3>{name}</h3><span class="task-meta">{target} · 套餐 {plan} · 节点 {escape(str(s['node_id']) or '自动')}</span></div>
 <div id="banner-{tid}" class="live-banner {css}"><span class="status-dot"></span><strong id="title-{tid}">{title}</strong><small id="phase-{tid}"></small></div>
-<div class="live-grid"><div>建单 / 付款 / 目标<strong id="progress-{tid}">{s['created']} / {s['paid']} / {qty}</strong></div><div>最高单价 / 预算<strong id="budget-{tid}">¥{cap:.2f} / ¥{budget:.2f}</strong></div><div>余额付款<strong id="pay-{tid}">{'开启' if s['pay'] else '关闭'}</strong></div><div>已确认支付<strong id="spent-{tid}">¥{s['spent'] / 100:.2f}</strong></div><div>当前库存<strong id="stock-{tid}">{escape(str(s['stock'] if s['stock'] is not None else '等待检测'))}</strong></div><div>最后检测<strong id="check-{tid}">{escape(str(s['lastCheck'] or '尚未检测'))}</strong></div><div>最后心跳<strong id="heartbeat-{tid}">等待连接</strong></div><div>下次检测<strong id="next-{tid}">等待连接</strong></div></div>
+<div class="live-grid"><div>建单 / 付款 / 目标<strong id="progress-{tid}">{s['created']} / {s['paid']} / {qty}</strong></div><div>最高单价 / 预算<strong id="budget-{tid}">¥{cap:.2f} / ¥{budget:.2f}</strong></div><div>余额付款<strong id="pay-{tid}">{'开启' if s['pay'] else '关闭'}</strong></div><div>已确认支付<strong id="spent-{tid}">¥{s['spent'] / 100:.2f}</strong></div><div>当前库存<strong id="stock-{tid}">{escape(str(s['stock'] if s['stock'] is not None else '等待检测'))}</strong></div><div>最后检测<strong id="check-{tid}">{escape(str(s['lastCheck'] or '尚未检测'))}</strong></div><div>检测间隔<strong id="interval-{tid}">{s['interval']} 秒</strong></div><div>最后心跳<strong id="heartbeat-{tid}">等待连接</strong></div><div>下次检测<strong id="next-{tid}">等待连接</strong></div></div>
 <p id="message-{tid}">{escape(s['message'])}</p><p id="error-{tid}" class="task-error">{escape(str(s['error'] or ''))}</p>
-<form method="post" action="/task-start"><fieldset id="start-fields-{tid}" {disabled}><input type="hidden" name="task_id" value="{tid}"><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="{qty}" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="{cap:.2f}" required><label>任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="{budget:.2f}" required><label><input type="checkbox" name="pay" value="1" style="width:auto" {'checked' if s['pay'] else ''}> 自动余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我已核对订单并授权本任务按以上参数自动下单</label><button>启动任务</button></fieldset></form>
+<form method="post" action="/task-start"><fieldset id="start-fields-{tid}" {disabled}><input type="hidden" name="task_id" value="{tid}"><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="{qty}" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="{cap:.2f}" required><label>任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="{budget:.2f}" required><label>检测间隔（秒，1–3600；仅本任务）</label><input type="number" name="interval" min="1" max="3600" value="{s['interval']}" required><label><input type="checkbox" name="pay" value="1" style="width:auto" {'checked' if s['pay'] else ''}> 自动余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我已核对订单并授权本任务按以上参数自动下单</label><button>启动任务</button></fieldset></form>
 <div class="task-actions"><form method="post" action="/task-stop"><input type="hidden" name="task_id" value="{tid}"><button>停止</button></form>{edit_box}<form method="post" action="/task-delete"><input type="hidden" name="task_id" value="{tid}">{archive_box}<button class="danger">删除任务</button></form></div>
 <details><summary>订单记录 / 补货记录 / 日志</summary><pre>{details}</pre><pre id="restocks-{tid}">等待读取补货记录</pre><pre id="logs-{tid}">等待实时日志</pre></details>
 </article>"""
@@ -663,7 +697,7 @@ def auto_panel():
     cards = "".join(task_card(t) for t in tasks)
     if not cards:
         cards = '<p class="empty">还没有任务。用下方「新建监控任务」创建第一个任务。</p>'
-    return f"""<section id="auto-task"><h2>自动购买任务 <small>共 {len(tasks)} 个</small></h2><p><small>每张卡片可启动、停止、编辑（修改需先停止并重新授权）和删除（有订单记录需勾选确认，订单会归档）。同一商品同时只允许一个运行中的任务；下单与付款串行执行，避免重复扣款。邮件只在「订单创建成功」和「余额付款成功」时发送；普通补货只记录时间，不发邮件。</small></p><small id="live-connection">实时连接中，每 3 秒只读刷新，不会重新下单。</small><div id="task-grid" class="task-grid">{cards}</div><section class="inner"><h2>全局补货历史（北京时间）</h2><p><small>只记录观察到的无货→有货时间，与是否下单或付款无关。</small></p><pre id="restock-history">等待读取补货记录</pre><h3>最近检测日志（最近10条）</h3><pre id="live-logs">等待实时日志</pre></section></section>"""
+    return f"""<section id="auto-task"><h2>自动购买任务 <small>共 {len(tasks)} 个</small></h2><p><small>每张卡片可启动、停止、编辑（修改需先停止并重新授权）和删除（有订单记录需勾选确认，订单会归档）。同一商品同时只允许一个运行中的任务；下单与付款串行执行，避免重复扣款。邮件只在「订单创建成功」和「余额付款成功」时发送；普通补货只记录时间，不发邮件。</small></p><small id="live-connection">实时连接中，每 3 秒只读刷新，不会重新下单。</small><div id="task-grid" class="task-grid">{cards}</div><section class="inner"><h3>最近检测日志（最近10条）</h3><pre id="live-logs">等待实时日志</pre></section></section>"""
 
 def task_create(form):
     if DRY:
@@ -683,6 +717,9 @@ def task_create(form):
     cap = cents(form.get("max_price", [""])[0])
     budget = cents(form.get("budget", [""])[0])
     pay = form.get("pay", [""])[0] == "1"
+    with config_lock:
+        default_interval = config["interval"]
+    interval = task_interval(form.get("interval"), default_interval)
     if not 1 <= qty <= 10 or budget < cap:
         raise RuntimeError("检查数量及预算")
     with config_lock:
@@ -704,6 +741,7 @@ def task_create(form):
             "plan_id": plan_id,
             "node_id": node_id,
             "os_preference": os_name,
+            "interval": interval,
             "quantity": qty,
             "cap": cap,
             "budget": budget,
@@ -745,11 +783,13 @@ def task_start(form):
             raise RuntimeError("任务不存在")
         if t.get("active"):
             raise RuntimeError("任务已在运行")
+        interval = task_interval(form.get("interval"), t.get("interval", INTERVAL))
         if any(o.get("state") not in ("created", "paid") for o in t.get("orders", [])):
             raise RuntimeError("存在未明确订单，禁止启动")
         if any(row.get("active") and row.get("target") == t.get("target") and str(row.get("plan_id")) == str(t.get("plan_id")) and row["id"] != tid for row in data["tasks"]):
             raise RuntimeError("同一商品已有运行中的任务")
-        t.update(quantity=qty, cap=cap, budget=budget, pay=pay, active=True, message="等待库存", account=account_hash(), error=None, updatedAt=now_bj())
+        t.update(quantity=qty, cap=cap, budget=budget, pay=pay, interval=interval, active=True, message="等待库存", account=account_hash(), error=None, updatedAt=now_bj())
+        task_runtime.setdefault(tid, {}).pop("next_due", None)
         tasks_write(data)
     task_beat(tid, "starting", "任务已重新启动")
     return "任务已启动"
@@ -787,6 +827,7 @@ def task_update(form):
             raise RuntimeError("任务不存在")
         if t.get("active"):
             raise RuntimeError("请先停止任务再修改")
+        interval = task_interval(form.get("interval"), t.get("interval", INTERVAL))
         if any(o.get("state") not in ("created", "paid") for o in t.get("orders", [])):
             raise RuntimeError("存在未明确订单，禁止修改")
         if t.get("orders") and (t.get("target") != target or str(t.get("plan_id")) != plan_id):
@@ -794,8 +835,9 @@ def task_update(form):
         if any(row.get("active") and row.get("target") == target and str(row.get("plan_id")) == plan_id and row["id"] != tid for row in data["tasks"]):
             raise RuntimeError("同一商品已有运行中的任务")
         t.update(name=name or (target + " 任务"), target=target, plan_id=plan_id, node_id=node_id,
-                 os_preference=os_name, quantity=qty, cap=cap, budget=budget, pay=pay,
+                 os_preference=os_name, quantity=qty, cap=cap, budget=budget, pay=pay, interval=interval,
                  message="参数已修改；等待启动", account=account_hash(), error=None, updatedAt=now_bj())
+        task_runtime.setdefault(tid, {}).pop("next_due", None)
         tasks_write(data)
     task_beat(tid, "stopped", "任务参数已修改")
     return "任务已修改"
@@ -1064,7 +1106,7 @@ summary{cursor:pointer;color:#a8ceff}
 @media(prefers-reduced-motion:reduce){.running .status-dot{animation:none}}
 """
 
-LIVE_JS = r"""(()=>{let last=null,received=0;const q=(id,r)=>(r||document).querySelector('#'+id);const put=(id,v,r)=>{const n=q(id,r);if(n)n.textContent=v};const money=n=>'¥'+(Number(n||0)/100).toFixed(2);const fmt=t=>new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});function draw(){if(!last)return;const now=last.now+(Date.now()-received)/1000;(last.tasks||[]).forEach(s=>{const r=q('task-'+s.id);if(!r)return;const age=s.heartbeat?Math.max(0,Math.floor(now-s.heartbeat)):null;const stale=age===null||age>Math.max(90,s.next?s.next-s.heartbeat+30:180);const failed=s.phase==='error'||s.uncertain||(!s.active&&String(s.message).startsWith('已暂停'));const live=s.active&&!stale&&!failed&&s.phase!=='disabled';const title=failed?'异常 / 暂停':s.active?(live?'监控运行中':'任务已启动 · 等待心跳'):(s.quantity&&s.created>=s.quantity?'任务已完成':'任务已停止');const b=q('banner-'+s.id,r);if(b)b.className='live-banner '+(failed?'warning':live?'running':'stopped');put('title-'+s.id,title,r);put('phase-'+s.id,({checking:'正在检测库存',waiting:'等待下一轮',ordering:'正在建单',paying:'处理付款',error:'检测异常',starting:'启动中',stopped:'',disabled:'监控关闭'})[s.phase]||'',r);put('progress-'+s.id,s.created+' / '+s.paid+' / '+s.quantity,r);put('budget-'+s.id,money(s.cap)+' / '+money(s.budget),r);put('pay-'+s.id,s.pay?'开启':'关闭',r);put('spent-'+s.id,money(s.spent),r);put('stock-'+s.id,s.stock!==null?s.stock:'等待检测',r);put('check-'+s.id,s.lastCheck||'尚未检测',r);put('heartbeat-'+s.id,age===null?'尚无心跳':age+' 秒前',r);put('next-'+s.id,s.next?Math.max(0,Math.ceil(s.next-now))+' 秒后':'未启用',r);put('message-'+s.id,s.message,r);put('error-'+s.id,s.error||'',r);put('restocks-'+s.id,(s.restocks||[]).map(x=>new Date(x.time).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})).join('\n')||'暂无补货记录',r);put('logs-'+s.id,(s.logs||[]).map(x=>fmt(x.time)+'  '+x.text).join('\n')||'暂无日志',r);const fs=q('start-fields-'+s.id,r);if(fs)fs.disabled=s.active||s.uncertain;});put('restock-history',(last.restocks||[]).map(x=>new Date(x.time).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})).join('\n')||'暂无补货记录');put('live-logs',(last.logs||[]).map(x=>fmt(x.time)+'  '+x.text).join('\n')||'暂无日志');}async function poll(){try{const r=await fetch('/live-status',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();last=await r.json();received=Date.now();draw();}catch(e){last=null;document.querySelectorAll('.live-banner').forEach(b=>{b.className='live-banner warning'});put('live-connection','无法读取服务器状态，不能据此判断任务是否停止');}finally{setTimeout(poll,3000)}}if(q('task-grid')){poll();setInterval(draw,1000)}})();"""
+LIVE_JS = r"""(()=>{let last=null,received=0;const q=(id,r)=>(r||document).querySelector('#'+id);const put=(id,v,r)=>{const n=q(id,r);if(n)n.textContent=v};const money=n=>'¥'+(Number(n||0)/100).toFixed(2);const fmt=t=>new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});function draw(){if(!last)return;const now=last.now+(Date.now()-received)/1000;(last.tasks||[]).forEach(s=>{const r=q('task-'+s.id);if(!r)return;const age=s.heartbeat?Math.max(0,Math.floor(now-s.heartbeat)):null;const stale=age===null||age>Math.max(90,s.next?s.next-s.heartbeat+30:180);const failed=s.phase==='error'||s.uncertain||(!s.active&&String(s.message).startsWith('已暂停'));const live=s.active&&!stale&&!failed&&s.phase!=='disabled';const title=failed?'异常 / 暂停':s.active?(live?'监控运行中':'任务已启动 · 等待心跳'):(s.quantity&&s.created>=s.quantity?'任务已完成':'任务已停止');const b=q('banner-'+s.id,r);if(b)b.className='live-banner '+(failed?'warning':live?'running':'stopped');put('title-'+s.id,title,r);put('phase-'+s.id,({checking:'正在检测库存',waiting:'等待下一轮',ordering:'正在建单',paying:'处理付款',error:'检测异常',starting:'启动中',stopped:'',disabled:'监控关闭'})[s.phase]||'',r);put('progress-'+s.id,s.created+' / '+s.paid+' / '+s.quantity,r);put('budget-'+s.id,money(s.cap)+' / '+money(s.budget),r);put('pay-'+s.id,s.pay?'开启':'关闭',r);put('spent-'+s.id,money(s.spent),r);put('stock-'+s.id,s.stock!==null?s.stock:'等待检测',r);put('check-'+s.id,s.lastCheck||'尚未检测',r);put('interval-'+s.id,s.interval+' 秒',r);put('heartbeat-'+s.id,age===null?'尚无心跳':age+' 秒前',r);put('next-'+s.id,s.next?Math.max(0,Math.ceil(s.next-now))+' 秒后':'未启用',r);put('message-'+s.id,s.message,r);put('error-'+s.id,s.error||'',r);put('restocks-'+s.id,(s.restocks||[]).map(x=>new Date(x.time).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})).join('\n')||'暂无补货记录',r);put('logs-'+s.id,(s.logs||[]).map(x=>fmt(x.time)+'  '+x.text).join('\n')||'暂无日志',r);const fs=q('start-fields-'+s.id,r);if(fs)fs.disabled=s.active||s.uncertain;});put('live-logs',(last.logs||[]).map(x=>fmt(x.time)+'  '+x.text).join('\n')||'暂无日志');}async function poll(){try{const r=await fetch('/live-status',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();last=await r.json();received=Date.now();draw();}catch(e){last=null;document.querySelectorAll('.live-banner').forEach(b=>{b.className='live-banner warning'});put('live-connection','无法读取服务器状态，不能据此判断任务是否停止');}finally{setTimeout(poll,3000)}}if(q('task-grid')){poll();setInterval(draw,1000)}})();"""
 
 def page(message="", rows=""):
     with config_lock:
@@ -1084,8 +1126,8 @@ def page(message="", rows=""):
     with lock:
         status = dict(snapshot)
     status_html = f"""<section><h2>实时状态</h2><p>监控焦点：{escape(str(status.get('product')))}　状态：{escape(str(status.get('status')))}　库存数量：{escape(str(status.get('stock', '未知')))}　通知次数：{status.get('notifiedCount', 0)}</p><p>最后检测：{escape(str(status.get('lastCheck')))}</p><p>异常：{escape(str(status.get('error') or '无'))}</p><a href="/">刷新状态</a></section>"""
-    new_task_html = f"""<section id="new-task"><h2>新建监控任务</h2><p><small>每个任务独立设置商品、数量、价格和预算；可从下方商品库存列表复制商品名称与套餐 ID。同一商品同时只允许一个运行中的任务。</small></p><form method="post" action="/task-create"><label>任务名称</label><input name="name" placeholder="例如：JPIIJ-Lite 补货" maxlength="60"><label>商品名称</label><input name="target" value="{target}" required maxlength="100"><label>套餐 ID</label><input name="plan_id" value="{plan_id}" required inputmode="numeric"><label>节点 ID（可留空，自动识别）</label><input name="node_id" value="" inputmode="numeric"><label>操作系统偏好</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="1" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="2499.00" required><label>本任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="2499.00" required><label><input type="checkbox" name="pay" value="1" style="width:auto"> 自动账户余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我已核对订单、同意服务协议并授权本任务自动下单及所选付款方式</label><button>创建并启动任务</button></form></section>"""
-    settings_html = f"""<section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS['api_client'] else '未读取')}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS['api_secret'] else '未读取')}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS['api_client'] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS['api_secret'] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称（监控焦点）</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode == 'api' else ''}>官方 API</option><option value="web" {'selected' if mode == 'web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，最少1；对所有任务生效）</label><input type="number" name="interval" min="1" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>正式购买数量及预算在各任务卡片中设置。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><details><summary>高级诊断</summary><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form></details><form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section>"""
+    new_task_html = f"""<section id="new-task"><h2>新建监控任务</h2><p><small>每个任务独立设置商品、数量、价格和预算；可从下方商品库存列表复制商品名称与套餐 ID。同一商品同时只允许一个运行中的任务。</small></p><form method="post" action="/task-create"><label>任务名称</label><input name="name" placeholder="例如：JPIIJ-Lite 补货" maxlength="60"><label>商品名称</label><input name="target" value="{target}" required maxlength="100"><label>套餐 ID</label><input name="plan_id" value="{plan_id}" required inputmode="numeric"><label>节点 ID（可留空，自动识别）</label><input name="node_id" value="" inputmode="numeric"><label>操作系统偏好</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>检测间隔（秒，1–3600；仅本任务）</label><input type="number" name="interval" min="1" max="3600" value="{interval}" required><label>购买数量（台）</label><input type="number" name="qty" min="1" max="10" value="1" required><label>最高单价（元）</label><input type="number" name="max_price" min="0.01" step="0.01" value="2499.00" required><label>本任务总金额上限（元）</label><input type="number" name="budget" min="0.01" step="0.01" value="2499.00" required><label><input type="checkbox" name="pay" value="1" style="width:auto"> 自动账户余额付款（真实扣款）</label><label><input type="checkbox" name="authorize" value="1" style="width:auto" required> 我已核对订单、同意服务协议并授权本任务自动下单及所选付款方式</label><button>创建并启动任务</button></form></section>"""
+    settings_html = f"""<section><h2>监控设置</h2><p>{escape(message)}</p><p><small>环境变量检测：AKILE_API_CLIENT：{("已读取" if ENV_CREDENTIALS['api_client'] else '未读取')}；AKILE_API_SECRET：{("已读取" if ENV_CREDENTIALS['api_secret'] else '未读取')}。仅显示状态，不显示值。</small></p><form method="post" action="/save"><label>Api-Client（{client_status}，留空保留）</label><input type="password" name="api_client" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS['api_client'] else ''}><label>Api-Secret（{secret_status}，留空保留）</label><input type="password" name="api_secret" autocomplete="new-password" {'disabled' if ENV_CREDENTIALS['api_secret'] else ''}><label>节点 ID</label><input name="node_id" value="{node}" placeholder="从商品列表识别"><label>套餐 ID（从列表选择）</label><input name="plan_id" value="{plan_id}"><label>活动代码 shop_code（可选）</label><input name="shop_code" value="{shop_code}"><label>目标商品名称（监控焦点）</label><input name="target" value="{target}" required><label>监控方式</label><select name="mode"><option value="api" {'selected' if mode == 'api' else ''}>官方 API</option><option value="web" {'selected' if mode == 'web' else ''}>原网页监控（仅 JPIIJ-Lite）</option></select><label>检测间隔（秒，1–3600；仅对全局监控焦点生效，各任务单独设置）</label><input type="number" name="interval" min="1" max="3600" value="{interval}" required><label><input style="width:auto" type="checkbox" name="enabled" value="1" {'checked' if enabled else ''}> 启用库存监控</label><label>操作系统偏好（实际镜像参数待验证）</label><input name="os_preference" value="{os_preference}" maxlength="100" required><label>计划购买数量（台）</label><input type="number" name="quantity" value="{quantity}" min="1" max="100" required><small>正式购买数量及预算在各任务卡片中设置。</small><label><input style="width:auto" type="checkbox" name="terms_confirmed" value="1" {'checked' if terms else ''}> 我已阅读并同意 AkileCloud 服务协议</label><label><input style="width:auto" type="checkbox" name="broadcast_confirmed" value="1" {'checked' if broadcast else ''}> 我已知悉广播 IP 及相关退款限制（适用时）</label><small>确认仅在本地保存，不代表官方已接受。</small><button>保存配置</button></form><form method="post" action="/test-api"><button>测试 API 凭证（查询订单列表）</button></form><form method="post" action="/catalog"><label>搜索商品名称</label><input name="search" placeholder="例如 JPIIJ-Lite"><label><input type="checkbox" name="available" value="1" style="width:auto" checked> 仅显示有库存商品</label><button>获取全部商品库存</button></form><details><summary>高级诊断</summary><form method="post" action="/catalog-diagnostic"><button>查看所选商品结构诊断</button></form><form method="post" action="/products"><button>获取当前节点商品列表（备用）</button></form></details><form method="post" action="/test-mail"><button>发送测试邮件</button></form><small>邮件使用 MiniPaaS 环境变量。</small></section>"""
     legacy_html = f"""<details><summary>旧版手动测试（仅诊断）</summary>{test_order_form()}</details>"""
     return (
         '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'

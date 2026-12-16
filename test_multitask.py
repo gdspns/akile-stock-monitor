@@ -26,12 +26,12 @@ app.stock_rows = lambda target, plan_id, rows=None: {
 
 form_a = {
     "name": ["任务 A"], "target": ["JPIIJ-Lite"], "plan_id": ["826"], "node_id": [""],
-    "os_preference": ["Ubuntu 22.04 LTS"], "qty": ["2"], "max_price": ["99.50"],
+    "os_preference": ["Ubuntu 22.04 LTS"], "interval": ["10"], "qty": ["2"], "max_price": ["99.50"],
     "budget": ["500.00"], "authorize": ["1"],
 }
 form_b = {
     "name": ["任务 B"], "target": ["JPIIJ-Pro"], "plan_id": ["822"], "node_id": ["10"],
-    "os_preference": ["Ubuntu 22.04 LTS"], "qty": ["1"], "max_price": ["199.00"],
+    "os_preference": ["Ubuntu 22.04 LTS"], "interval": ["30"], "qty": ["1"], "max_price": ["199.00"],
     "budget": ["300.00"], "pay": ["1"], "authorize": ["1"],
 }
 print("create A:", app.task_create(form_a))
@@ -40,6 +40,7 @@ state = app.live_state()
 assert len(state["tasks"]) == 2, state
 assert [t["name"] for t in state["tasks"]] == ["任务 A", "任务 B"]
 assert state["tasks"][0]["cap"] == 9950 and state["tasks"][0]["budget"] == 50000
+assert state["tasks"][0]["interval"] == 10 and state["tasks"][1]["interval"] == 30
 assert state["tasks"][1]["pay"] is True
 html = app.page()
 assert html.count('class="task-card"') == 2
@@ -48,6 +49,11 @@ assert 'action="/task-create"' in html
 assert 'action="/task-update"' in html
 assert '编辑 / 修改任务' in html
 assert 'action="/task-delete"' in html
+assert '全局补货历史' not in html
+assert 'restock-history' not in html
+assert '最近检测日志' in html
+assert 'name="interval"' in html
+assert 'id="interval-' in html
 print("page cards:", html.count('class="task-card"'))
 
 # Duplicate active task for same product must be rejected.
@@ -62,12 +68,12 @@ print("stop A:", app.task_stop(tid_a))
 assert app.live_state()["tasks"][0]["active"] is False
 update_form = {
     "task_id": [tid_a], "name": ["改名任务"], "target": ["JPIIJ-Lite"], "plan_id": ["826"],
-    "node_id": ["9"], "os_preference": ["Ubuntu 22.04 LTS"], "qty": ["3"],
+    "node_id": ["9"], "os_preference": ["Ubuntu 22.04 LTS"], "interval": ["7"], "qty": ["3"],
     "max_price": ["88.80"], "budget": ["500.00"], "pay": ["1"], "authorize": ["1"],
 }
 print("update A:", app.task_update(update_form))
 updated = app.live_state()["tasks"][0]
-assert updated["name"] == "改名任务" and updated["quantity"] == 3 and updated["cap"] == 8880 and updated["pay"] is True
+assert updated["name"] == "改名任务" and updated["quantity"] == 3 and updated["cap"] == 8880 and updated["pay"] is True and updated["interval"] == 7
 print("start A:", app.task_start({**form_a, "task_id": [tid_a]}))
 assert app.live_state()["tasks"][0]["active"] is True
 app.task_stop(state["tasks"][1]["id"])
