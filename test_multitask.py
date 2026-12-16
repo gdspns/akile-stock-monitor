@@ -51,7 +51,8 @@ assert '编辑 / 修改任务' in html
 assert 'action="/task-delete"' in html
 assert '全局补货历史' not in html
 assert 'restock-history' not in html
-assert '最近检测日志' in html
+assert '最近检测日志' not in html
+assert 'live-logs' not in html
 assert 'name="interval"' in html
 assert 'id="interval-' in html
 print("page cards:", html.count('class="task-card"'))
