@@ -48,6 +48,7 @@ assert 'id="task-' in html
 assert 'action="/task-create"' in html
 assert 'action="/task-update"' in html
 assert '编辑 / 修改任务' in html
+assert '启动任务 / 修改参数' in html
 assert 'action="/task-delete"' in html
 assert '全局补货历史' not in html
 assert 'restock-history' not in html
